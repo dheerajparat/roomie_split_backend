@@ -56,7 +56,7 @@ def create_expense(
 
     # Determine split members (default to all active room members if not specified)
     if expense_in.split_user_ids and len(expense_in.split_user_ids) > 0:
-        split_ids = list(set(expense_in.split_user_ids))
+        split_ids = list(dict.fromkeys(expense_in.split_user_ids))
         for uid in split_ids:
             if uid not in active_member_ids:
                 raise HTTPException(
@@ -65,7 +65,13 @@ def create_expense(
                 )
     else:
         # Default: all active members in the room
-        split_ids = list(active_member_ids)
+        split_ids = sorted(active_member_ids)
+
+    if round(expense_in.amount, 2) <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Expense amount must be at least 0.01",
+        )
 
     if not split_ids:
         raise HTTPException(

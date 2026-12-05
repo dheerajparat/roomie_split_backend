@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     # Required in .env. Generate with: openssl rand -hex 32
     SECRET_KEY: str
     ALGORITHM: str = "HS256"
-    DIRECT_RESET_PASSWORD: str
+    DIRECT_RESET_PASSWORD: Optional[str] = None
     
 
     # PostgreSQL Database
@@ -34,12 +34,11 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "*"
 
     # Password reset
-    # Password reset
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 10
 
     # Public backend webpage used by password-reset emails
     PASSWORD_RESET_WEB_URL: str = (
-        "https://YOUR-RAILWAY-DOMAIN/api/auth/forgetpassword"
+        "https://roomiesplitbackend-production.up.railway.app/api/auth/forgetpassword"
     )
 
     # Admin emails that can always reset password directly (token returned in response)

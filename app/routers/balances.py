@@ -81,6 +81,27 @@ def record_settlement(
     current_user: User = Depends(get_current_user),
 ):
     """Record a debt settlement payment from current user to receiver."""
+    sender_mem = (
+        db.query(RoomMembership)
+        .filter(
+            RoomMembership.room_id == room_id,
+            RoomMembership.user_id == current_user.id,
+            RoomMembership.status == MembershipStatus.ACCEPTED.value,
+        )
+        .first()
+    )
+    if not sender_mem:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not an active member of this room",
+        )
+
+    if settle_in.receiver_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot record a settlement to yourself",
+        )
+
     # Verify receiver exists and is in room
     rec_mem = (
         db.query(RoomMembership)

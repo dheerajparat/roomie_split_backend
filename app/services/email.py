@@ -112,10 +112,15 @@ def _send_via_resend(to_email: str, reset_url: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _send_via_brevo(to_email: str, reset_url: str) -> bool:
+    sender_email = settings.BREVO_FROM_EMAIL or settings.BREVO_SENDER_EMAIL
+    if not sender_email:
+        logger.error("BREVO_API_KEY is set but BREVO_FROM_EMAIL / BREVO_SENDER_EMAIL is missing")
+        return False
+
     payload = json.dumps({
         "sender": {
             "name": "RoomieSplit",
-            "email": settings.BREVO_FROM_EMAIL or settings.BREVO_SENDER_EMAIL,
+            "email": sender_email,
         },
         "to": [{"email": to_email}],
         "subject": "Reset your RoomieSplit password",

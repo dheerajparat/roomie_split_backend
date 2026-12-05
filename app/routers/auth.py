@@ -1,13 +1,14 @@
 from datetime import datetime, timedelta, timezone
-from typing import List
+from html import escape
 import logging
+import secrets
+from typing import List
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.config import settings
-from html import escape
-from urllib.parse import quote
-from fastapi.responses import HTMLResponse
 
 logger = logging.getLogger(__name__)
 from app.db.session import get_db
@@ -39,9 +40,22 @@ RESET_REQUEST_MESSAGE = "If this email exists, a password reset link has been se
 
 @router.post("/register", response_model=Token, status_code=status.HTTP_201_CREATED)
 def register(user_in: UserCreate, db: Session = Depends(get_db)):
-    # Check if user already exists
+    normalized_email = str(user_in.email).strip().lower()
+    normalized_username = user_in.username.strip()
+    normalized_name = user_in.full_name.strip()
+
+    if not normalized_username or not normalized_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Username and full name cannot be empty.",
+        )
+
+    # Check if user already exists (case-insensitive)
     existing = db.query(User).filter(
-        or_(User.email == user_in.email, User.username == user_in.username)
+        or_(
+            User.email.ilike(normalized_email),
+            User.username.ilike(normalized_username),
+        )
     ).first()
     if existing:
         raise HTTPException(
@@ -50,9 +64,9 @@ def register(user_in: UserCreate, db: Session = Depends(get_db)):
         )
 
     db_user = User(
-        email=user_in.email,
-        username=user_in.username,
-        full_name=user_in.full_name,
+        email=normalized_email,
+        username=normalized_username,
+        full_name=normalized_name,
         hashed_password=get_password_hash(user_in.password),
     )
     db.add(db_user)
@@ -68,10 +82,11 @@ def register(user_in: UserCreate, db: Session = Depends(get_db)):
 
 @router.post("/login", response_model=Token)
 def login(login_data: UserLogin, db: Session = Depends(get_db)):
+    identifier = login_data.username_or_email.strip()
     user = db.query(User).filter(
         or_(
-            User.email == login_data.username_or_email,
-            User.username == login_data.username_or_email,
+            User.email.ilike(identifier),
+            User.username.ilike(identifier),
         )
     ).first()
     if not user or not verify_password(login_data.password, user.hashed_password):
@@ -144,7 +159,14 @@ def direct_reset_password(
     reset_data: DirectResetPasswordRequest,
     db: Session = Depends(get_db),
 ):
-    if reset_data.master_password != settings.DIRECT_RESET_PASSWORD:
+    if not settings.DIRECT_RESET_PASSWORD:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Direct password reset is not configured on this server.",
+        )
+    if not secrets.compare_digest(
+        reset_data.master_password, settings.DIRECT_RESET_PASSWORD
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid master password.",
@@ -188,11 +210,14 @@ def reset_password(
     )
 
     now = datetime.now(timezone.utc)
-    if (
-        not user
-        or not user.reset_password_expires_at
-        or user.reset_password_expires_at.replace(tzinfo=timezone.utc) < now
-    ):
+    expires_at = user.reset_password_expires_at if user else None
+    if expires_at is not None:
+        expires_at = (
+            expires_at.replace(tzinfo=timezone.utc)
+            if expires_at.tzinfo is None
+            else expires_at.astimezone(timezone.utc)
+        )
+    if not user or not expires_at or expires_at < now:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired reset token.",
@@ -234,7 +259,23 @@ def search_users(
     )
     return [UserOut.model_validate(u) for u in users]
 @router.get("/forgetpassword", response_class=HTMLResponse)
-def forget_password_page(token: str):
+def forget_password_page(token: str = ""):
+    if not token.strip():
+        return HTMLResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content="""
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Invalid Reset Link - RoomieSplit</title></head>
+<body style="font-family:Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#f5f7fb;margin:0">
+  <div style="background:#fff;padding:30px;border-radius:16px;max-width:420px;width:92%;box-shadow:0 10px 35px rgba(0,0,0,0.1)">
+    <h2 style="margin-top:0;color:#dc2626">Invalid Reset Link</h2>
+    <p style="color:#555">This password reset link is missing a token. Please request a new password reset link from the RoomieSplit app.</p>
+  </div>
+</body>
+</html>
+""",
+        )
     safe_token = escape(token, quote=True)
 
     return HTMLResponse(

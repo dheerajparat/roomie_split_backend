@@ -271,11 +271,11 @@ def invite_user_to_room(
             detail="Only active room members can invite roommates",
         )
 
-    # Find the target user by email or username
+    # Find the target user by email or username (case-insensitive)
     query_str = req.username_or_email.strip()
     target_user = (
         db.query(User)
-        .filter(or_(User.email == query_str, User.username == query_str))
+        .filter(or_(User.email.ilike(query_str), User.username.ilike(query_str)))
         .first()
     )
     if not target_user:
@@ -408,7 +408,7 @@ def remove_room_member(
         )
 
     # Cannot remove the creator (creator must delete the room instead)
-    if user_id == room.created_by_id and not is_self_leave:
+    if user_id == room.created_by_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot remove the room creator. Creator should delete the room instead.",
