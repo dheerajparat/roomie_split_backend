@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import mimetypes
 import re
 import urllib.error
 import urllib.request
@@ -437,10 +438,13 @@ def _gemini_analysis(
         f"Filename: {filename or 'unknown'}\n"
         f"OCR/text found locally:\n{extracted_text[:12000]}"
     )
+    resolved_mime = content_type
+    if not resolved_mime or resolved_mime == "application/octet-stream":
+        resolved_mime = mimetypes.guess_type(filename or "")[0]
     return gemini_json(
         prompt,
         file_bytes=file_bytes,
-        mime_type=content_type if file_bytes else None,
+        mime_type=resolved_mime if file_bytes else None,
     )
 
 
