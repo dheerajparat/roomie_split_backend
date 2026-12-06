@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -18,6 +18,44 @@ class ReceiptAnalysis(BaseModel):
     provider: str = "rules"
     warning: Optional[str] = None
     language: Optional[str] = None
+    paid_by_name: Optional[str] = None
+    split_with_names: list[str] = Field(default_factory=list)
+
+
+class AiChatMessage(BaseModel):
+    role: Literal["user", "assistant"] = "user"
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AiExpenseDraft(BaseModel):
+    title: Optional[str] = None
+    amount: Optional[float] = None
+    category: Optional[str] = None
+    expense_date: Optional[date] = None
+    description: Optional[str] = None
+    paid_by_id: Optional[int] = None
+    split_user_ids: list[int] = Field(default_factory=list)
+    paid_by_name: Optional[str] = None
+    split_with_names: list[str] = Field(default_factory=list)
+
+
+class AiChatRequest(BaseModel):
+    room_id: int
+    message: str = Field(min_length=1, max_length=4000)
+    language: str = Field(default="auto", max_length=16)
+    history: list[AiChatMessage] = Field(default_factory=list, max_length=20)
+    draft: Optional[AiExpenseDraft] = None
+    confirm: bool = False
+
+
+class AiChatResponse(BaseModel):
+    reply: str
+    intent: Literal["answer", "create_expense", "needs_details", "duplicate_warning"] = "answer"
+    missing_fields: list[str] = Field(default_factory=list)
+    draft: Optional[AiExpenseDraft] = None
+    duplicate_expense_id: Optional[int] = None
+    duplicate_message: Optional[str] = None
+    provider: str = "rules"
 
 
 class AiDailySummary(BaseModel):

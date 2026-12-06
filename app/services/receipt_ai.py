@@ -374,6 +374,21 @@ def _classify_category(text: str) -> str | None:
 
 
 def _extract_title(lines: list[str], filename: str | None) -> str | None:
+    # Conversational inputs often arrive as one long line.  Do not use the
+    # whole sentence as the expense title; pull out the merchant/item phrase.
+    conversational = " ".join(lines[:3])
+    patterns = (
+        r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for)\s+(.+?)(?=\s+(?:today|yesterday|on|dated)\b|$)",
+        r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+        r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, conversational, re.IGNORECASE)
+        if match:
+            candidate = re.sub(r"[^\w&' .-]", " ", match.group(1), flags=re.UNICODE)
+            candidate = re.sub(r"\s+", " ", candidate).strip(" .,-")
+            if 2 <= len(candidate) <= 70 and not re.fullmatch(r"[\d .,/-]+", candidate):
+                return candidate
     noise = re.compile(
         r"invoice|tax|receipt|order\s*id|invoice\s*no|date|total|amount|"
         r"payment\s+(successful|failed)|upi|gstin|phone|address|www\.|https?://",
@@ -428,11 +443,17 @@ def _gemini_analysis(
     prompt = (
         "You are RoomieSplit's multilingual expense parser. Read the user text, "
         "receipt image, or PDF and return ONLY JSON with these keys: "
-        "title, amount, category, expense_date, description, detected_items, language. "
+        "title, amount, category, expense_date, description, detected_items, "
+        "language, paid_by_name, split_with_names. "
         "Understand Hindi, Hinglish, English, Marathi, Gujarati, Bengali, Tamil, "
         "Telugu and other languages. Keep title/description natural to the input "
         "language, but normalize category to exactly one of Groceries, Vegetables, "
         "Food & Dining, Utilities, Rent, Household, Snacks, Other. "
+        "TITLE RULE: title must be only a short merchant, shop, bill, or item name "
+        "(for example Blinkit, Electricity bill, Vegetables). Never put the whole "
+        "user sentence or receipt text into title. For 'I paid 450 to Blinkit today' "
+        "return title='Blinkit', amount=450. Extract payer and split names only when "
+        "the input clearly says them; otherwise use null or []. "
         "Use ISO date YYYY-MM-DD or null; amount is a number or null; never guess "
         "missing values.\n\n"
         f"Filename: {filename or 'unknown'}\n"
@@ -471,7 +492,8 @@ def _ollama_analysis(
         "format": "json",
         "options": {"temperature": 0},
     }
-    if file_bytes and (content_type or "").lower().startswith("image/"):
+    resolved_mime = content_type or mimetypes.guess_type(filename or "")[0] or ""
+    if file_bytes and resolved_mime.lower().startswith("image/"):
         payload["images"] = [base64.b64encode(file_bytes).decode("ascii")]
 
     endpoint = f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/generate"
@@ -512,7 +534,7 @@ def _merge_ai_and_rules(
     amount = _to_amount(ai.get("amount")) or rules.amount
     expense_date = _to_date(ai.get("expense_date") or ai.get("date")) or rules.expense_date
     category = _normalize_category(ai.get("category")) or rules.category
-    title = _clean_string(ai.get("title")) or rules.title
+    title = _clean_ai_title(ai.get("title")) or rules.title
     description = _clean_string(ai.get("description")) or rules.description
     raw_items = ai.get("detected_items")
     items = [str(value).strip() for value in raw_items if str(value).strip()] if isinstance(raw_items, list) else rules.detected_items
@@ -529,6 +551,8 @@ def _merge_ai_and_rules(
         provider=provider,
         warning=None if detected == 4 else "Please verify any fields the local AI could not read.",
         language=_clean_string(ai.get("language") or ai.get("source_language")),
+        paid_by_name=_clean_string(ai.get("paid_by_name") or ai.get("paid_by")),
+        split_with_names=_clean_string_list(ai.get("split_with_names") or ai.get("split_with")),
     )
 
 
@@ -537,6 +561,24 @@ def _clean_string(value: Any) -> str | None:
         return None
     value = str(value).strip()
     return value[:500] if value else None
+
+
+def _clean_ai_title(value: Any) -> str | None:
+    cleaned = _clean_string(value)
+    if not cleaned:
+        return None
+    # A model occasionally echoes the prompt or the complete message despite
+    # the schema.  Keep a useful short label in that case.
+    if len(cleaned) <= 80 and not re.search(r"\b(i\s+(paid|spent)|please|add this|amount is)\b", cleaned, re.I):
+        return cleaned
+    shortened = _extract_title([cleaned], None)
+    return shortened or cleaned[:80].strip()
+
+
+def _clean_string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [text for text in (_clean_string(item) for item in value) if text][:10]
 
 
 def _to_amount(value: Any) -> float | None:
