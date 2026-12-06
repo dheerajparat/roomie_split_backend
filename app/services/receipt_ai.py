@@ -318,6 +318,19 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
             if value is not None:
                 return value
 
+    # Conversational text often has a plain number without a currency symbol:
+    # "I paid 450 to Blinkit" / "spent 300 on vegetables".
+    conversational_amount = re.search(
+        r"\b(?:paid|pay|spent|spend|cost|amount|for)\s*(?:is|of|was)?\s*"
+        r"(?:₹|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
+        full_text,
+        re.IGNORECASE,
+    )
+    if conversational_amount:
+        value = valid(conversational_amount.group(1))
+        if value is not None:
+            return value
+
     values = [valid(match.group(1)) for match in _CURRENCY_AMOUNT.finditer(full_text)]
     values = [value for value in values if value is not None]
     return max(values) if values else None

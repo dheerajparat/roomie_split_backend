@@ -28,6 +28,16 @@ def test_receipt_ai_is_safe_when_content_is_unreadable():
     assert result.amount is None
 
 
+def test_receipt_ai_rules_parse_conversational_expense_without_currency_symbol():
+    result = analyze_receipt_content(
+        supplied_text="I paid 450 to Blinkit today for groceries"
+    )
+
+    assert result.title == "Blinkit"
+    assert result.amount == 450
+    assert result.category == "Groceries"
+
+
 def test_receipt_ai_uses_gemini_for_multilingual_input(monkeypatch):
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(settings, "AI_PROVIDER", "auto")
