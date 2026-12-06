@@ -7,13 +7,13 @@ import mimetypes
 import re
 import urllib.error
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import BytesIO
 from typing import Any
 
 from app.core.config import settings
 from app.schemas.ai import ReceiptAnalysis
-from app.services.gemini_ai import gemini_json
+from app.services.gemini_ai import gemini_json, sniff_mime_type
 
 logger = logging.getLogger(__name__)
 
@@ -57,23 +57,34 @@ _CATEGORY_KEYWORDS = {
         "supermarket",
         "kirana",
         "milk",
+        "doodh",
         "curd",
+        "dahi",
         "bread",
         "atta",
         "rice",
+        "chawal",
         "paneer",
         "eggs",
+        "ande",
+        "ration",
     ),
     "Vegetables": (
         "vegetable",
         "vegetables",
         "sabzi",
+        "sabji",
         "fruits",
+        "fal",
         "tomato",
+        "tamatar",
         "onion",
+        "pyaz",
         "potato",
+        "aloo",
         "greens",
         "coriander",
+        "dhaniya",
         "fresh produce",
     ),
     "Food & Dining": (
@@ -91,13 +102,21 @@ _CATEGORY_KEYWORDS = {
         "dining",
         "dhaba",
         "food",
+        "khana",
+        "lunch",
+        "dinner",
+        "breakfast",
+        "nashta",
+        "tiffin",
     ),
     "Utilities": (
         "electricity",
+        "bijli",
         "power bill",
         "bescom",
         "tata power",
         "water bill",
+        "pani",
         "wifi",
         "broadband",
         "fiber",
@@ -107,6 +126,7 @@ _CATEGORY_KEYWORDS = {
         "vodafone",
         "internet",
         "gas bill",
+        "cylinder",
         "indane",
         "recharge",
         "utility",
@@ -119,6 +139,8 @@ _CATEGORY_KEYWORDS = {
         "maintenance",
         "society",
         "landlord",
+        "kiraya",
+        "room rent",
         "rent",
     ),
     "Household": (
@@ -129,6 +151,8 @@ _CATEGORY_KEYWORDS = {
         "phenyl",
         "cleaner",
         "cleaning",
+        "safai",
+        "maid",
         "broom",
         "mop",
         "household",
@@ -150,6 +174,9 @@ _CATEGORY_KEYWORDS = {
         "coffee",
         "chai",
         "tea",
+        "samosa",
+        "momo",
+        "maggi",
     ),
 }
 
@@ -346,7 +373,32 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
 
     values = [valid(match.group(1)) for match in _CURRENCY_AMOUNT.finditer(full_text)]
     values = [value for value in values if value is not None]
-    return max(values) if values else None
+    if values:
+        return max(values)
+
+    # Short expense messages without currency symbol:
+    # "Blinkit 450", "sabzi 120 today", "450 ka blinkit", "doodh 60"
+    if len(lines) <= 2 and len(full_text) <= 120:
+        trailing = re.search(
+            r"(?:^|\s)([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr|rupees?|rupaye|ka|ki|ke)?(?:\s+(?:today|yesterday|aaj|kal|paid|by|split)\b.*)?$",
+            full_text.strip(),
+            re.IGNORECASE,
+        )
+        if trailing:
+            value = valid(trailing.group(1))
+            if value is not None:
+                return value
+        leading = re.match(
+            r"^\s*(?:₹|rs\.?|inr)?\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*(?:rs\.?|inr|rupees?|rupaye)?\s+(?:ka|ki|ke|for|to|on)\s+",
+            full_text.strip(),
+            re.IGNORECASE,
+        )
+        if leading:
+            value = valid(leading.group(1))
+            if value is not None:
+                return value
+
+    return None
 
 
 def _extract_date(text: str) -> date | None:
@@ -386,6 +438,11 @@ def _extract_date(text: str) -> date | None:
         month = _MONTHS.get(match.group(1).lower())
         if month:
             return make(int(match.group(3)), month, int(match.group(2)))
+
+    if re.search(r"\b(?:today|aaj)\b|आज", text, re.IGNORECASE):
+        return date.today()
+    if re.search(r"\byesterday\b|कल", text, re.IGNORECASE):
+        return date.today() - timedelta(days=1)
     return None
 
 
@@ -404,10 +461,12 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
     # whole sentence as the expense title; pull out the merchant/item phrase.
     conversational = " ".join(lines[:3])
     patterns = (
-        r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|on)\b|$)",
-        r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for)\s+(.+?)(?=\s+(?:today|yesterday|on|dated)\b|$)",
-        r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
-        r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+        r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|aaj|on)\b|$)",
+        r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|on|dated|split)\b|$)",
+        r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday|aaj|kal)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+        r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+        r"^\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye)?\s+(?:ka|ki|ke|for|to)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|paid|by|split)\b|$)",
+        r"^\s*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
     )
     for pattern in patterns:
         match = re.search(pattern, conversational, re.IGNORECASE)
@@ -487,8 +546,8 @@ def _gemini_analysis(
         f"Filename: {filename or 'unknown'}\n"
         f"OCR/text found locally:\n{extracted_text[:12000]}"
     )
-    resolved_mime = content_type
-    if not resolved_mime or resolved_mime == "application/octet-stream":
+    resolved_mime = sniff_mime_type(file_bytes, content_type)
+    if not resolved_mime:
         resolved_mime = mimetypes.guess_type(filename or "")[0]
     return gemini_json(
         prompt,

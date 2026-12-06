@@ -43,7 +43,7 @@ class AiChatRequest(BaseModel):
     room_id: int
     message: str = Field(min_length=1, max_length=4000)
     language: str = Field(default="auto", max_length=16)
-    history: list[AiChatMessage] = Field(default_factory=list, max_length=20)
+    history: list[AiChatMessage] = Field(default_factory=list, max_length=50)
     draft: Optional[AiExpenseDraft] = None
     confirm: bool = False
 
