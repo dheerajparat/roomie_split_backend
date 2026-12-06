@@ -362,7 +362,6 @@ def delete_room(
     db.delete(room)
     db.commit()
     return None
-
 @router.delete("/{room_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_room_member(
     room_id: int,
@@ -432,4 +431,3 @@ def remove_room_member(
     db.delete(target_mem)
     db.commit()
     return None
-

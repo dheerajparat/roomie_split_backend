@@ -31,7 +31,7 @@ class ForgotPasswordResponse(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str
     new_password: str
-    
+
 
     @field_validator("new_password")
     @classmethod

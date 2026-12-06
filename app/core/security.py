@@ -21,16 +21,16 @@ def get_password_hash(password: str) -> str:
         raise ValueError("Password cannot be longer than 72 bytes.")
     return pwd_context.hash(password)
 
-def create_access_token(subject: Union[str, Any]) -> str:
-    to_encode = {
-        "sub": str(subject)
-    }
-
-    return jwt.encode(
-        to_encode,
-        settings.SECRET_KEY,
-        algorithm=settings.ALGORITHM,
+def create_access_token(
+    subject: Union[str, Any], expires_delta: timedelta | None = None
+) -> str:
+    expire = datetime.now(timezone.utc) + (
+        expires_delta
+        if expires_delta is not None
+        else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     )
+    to_encode = {"exp": expire, "sub": str(subject)}
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 def create_password_reset_token() -> str:
     return secrets.token_urlsafe(32)

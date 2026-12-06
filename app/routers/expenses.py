@@ -224,4 +224,3 @@ def delete_expense(
     db.delete(exp)
     db.commit()
     return None
-
