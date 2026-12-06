@@ -1,4 +1,6 @@
 from app.services.receipt_ai import analyze_receipt_content
+from app.core.config import settings
+import app.services.receipt_ai as receipt_ai
 
 
 def test_receipt_ai_rules_extracts_common_invoice_fields():
@@ -24,3 +26,28 @@ def test_receipt_ai_is_safe_when_content_is_unreadable():
     assert result.provider == "rules-no-text"
     assert result.warning
     assert result.amount is None
+
+
+def test_receipt_ai_uses_gemini_for_multilingual_input(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "AI_PROVIDER", "auto")
+    monkeypatch.setattr(
+        receipt_ai,
+        "gemini_json",
+        lambda *args, **kwargs: {
+            "title": "दूध और सब्ज़ी",
+            "amount": 240,
+            "category": "Groceries",
+            "expense_date": "2026-12-06",
+            "description": "आज का किराना",
+            "detected_items": ["दूध", "सब्ज़ी"],
+            "language": "hi",
+        },
+    )
+
+    result = analyze_receipt_content(supplied_text="दूध और सब्ज़ी 240 रुपये")
+
+    assert result.provider == "gemini"
+    assert result.language == "hi"
+    assert result.amount == 240
+    assert result.category == "Groceries"

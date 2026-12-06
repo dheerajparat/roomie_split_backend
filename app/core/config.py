@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     # Receipt AI.  "auto" uses local Ollama when available and always falls
     # back to deterministic extraction, so the API does not need a paid key.
     AI_PROVIDER: str = "auto"
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-2.5-flash-lite"
+    GEMINI_TIMEOUT_SECONDS: int = 45
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
     OLLAMA_MODEL: str = "qwen2.5vl:3b"
     OLLAMA_TIMEOUT_SECONDS: int = 4

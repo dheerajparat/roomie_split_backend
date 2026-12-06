@@ -12,6 +12,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.schemas.ai import ReceiptAnalysis
+from app.services.gemini_ai import gemini_json
 
 logger = logging.getLogger(__name__)
 
@@ -207,15 +208,25 @@ def analyze_receipt_content(
         provider = f"rules+{extraction_provider}"
 
     ai_result = None
-    if settings.AI_PROVIDER.strip().lower() not in {"rules", "off", "disabled"}:
-        ai_result = _ollama_analysis(
-            file_bytes=file_bytes,
-            filename=filename,
-            content_type=content_type,
-            extracted_text=text,
-        )
+    ai_provider = settings.AI_PROVIDER.strip().lower()
+    if ai_provider not in {"rules", "off", "disabled"}:
+        if settings.GEMINI_API_KEY and ai_provider != "ollama":
+            ai_result = _gemini_analysis(
+                file_bytes=file_bytes,
+                filename=filename,
+                content_type=content_type,
+                extracted_text=text,
+            )
+        if ai_result is None and ai_provider in {"auto", "ollama"}:
+            ai_result = _ollama_analysis(
+                file_bytes=file_bytes,
+                filename=filename,
+                content_type=content_type,
+                extracted_text=text,
+            )
     if ai_result:
-        return _merge_ai_and_rules(ai_result, rules, raw_text=text, provider="ollama")
+        provider = "gemini" if settings.GEMINI_API_KEY and ai_provider != "ollama" else "ollama"
+        return _merge_ai_and_rules(ai_result, rules, raw_text=text, provider=provider)
 
     return rules.model_copy(update={"provider": provider})
 
@@ -406,6 +417,33 @@ def _make_description(lines: list[str], title: str | None, items: list[str]) -> 
     return " | ".join(chosen)[:500]
 
 
+def _gemini_analysis(
+    *,
+    file_bytes: bytes,
+    filename: str | None,
+    content_type: str | None,
+    extracted_text: str,
+) -> dict[str, Any] | None:
+    prompt = (
+        "You are RoomieSplit's multilingual expense parser. Read the user text, "
+        "receipt image, or PDF and return ONLY JSON with these keys: "
+        "title, amount, category, expense_date, description, detected_items, language. "
+        "Understand Hindi, Hinglish, English, Marathi, Gujarati, Bengali, Tamil, "
+        "Telugu and other languages. Keep title/description natural to the input "
+        "language, but normalize category to exactly one of Groceries, Vegetables, "
+        "Food & Dining, Utilities, Rent, Household, Snacks, Other. "
+        "Use ISO date YYYY-MM-DD or null; amount is a number or null; never guess "
+        "missing values.\n\n"
+        f"Filename: {filename or 'unknown'}\n"
+        f"OCR/text found locally:\n{extracted_text[:12000]}"
+    )
+    return gemini_json(
+        prompt,
+        file_bytes=file_bytes,
+        mime_type=content_type if file_bytes else None,
+    )
+
+
 def _ollama_analysis(
     *,
     file_bytes: bytes,
@@ -486,6 +524,7 @@ def _merge_ai_and_rules(
         confidence=round(max(rules.confidence, detected / 4), 2),
         provider=provider,
         warning=None if detected == 4 else "Please verify any fields the local AI could not read.",
+        language=_clean_string(ai.get("language") or ai.get("source_language")),
     )
 
 
