@@ -2,10 +2,12 @@ from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.main import app
+from app.models.user import User
 from app.services.gemini_ai import sniff_mime_type
 import app.routers.ai as ai_router
 import app.services.receipt_ai as receipt_ai
 from app.services.receipt_ai import analyze_receipt_content
+from app.services.upi import normalize_phone_number, validate_upi_id
 
 
 def test_receipt_ai_rules_extracts_common_invoice_fields():
@@ -80,6 +82,91 @@ def test_receipt_ai_uses_gemini_for_multilingual_input(monkeypatch):
     assert result.language == "hi"
     assert result.amount == 240
     assert result.category == "Groceries"
+
+
+def test_receipt_ai_rules_parse_upi_screenshots_without_rupee_symbol():
+    phonepe = analyze_receipt_content(
+        supplied_text=(
+            "Transaction Successful\n"
+            "08:45 pm on 06 Dec 2026\n"
+            "Paid to\n"
+            "9876543210@ybl  240\n"
+            "Banking Name: SHARMA VEGETABLES\n"
+            "Debited from\n"
+            "State Bank of India - 1234  240\n"
+            "UTR: 634012345678"
+        ),
+        filename="Screenshot_20261206-204500_PhonePe.png",
+    )
+    assert phonepe.title == "SHARMA VEGETABLES"
+    assert phonepe.amount == 240
+    assert phonepe.category == "Vegetables"
+    assert phonepe.expense_date.isoformat() == "2026-12-06"
+
+    gpay = analyze_receipt_content(
+        supplied_text=(
+            "9:41\n"
+            "Paid to\n"
+            "Ramesh Dairy\n"
+            "+91 98765 43210\n"
+            "350\n"
+            "Completed\n"
+            "6 Dec, 20:15\n"
+            "Google Pay • UPI"
+        ),
+        filename="Screenshot_20261206-201500_Google_Pay.png",
+    )
+    assert gpay.title == "Ramesh Dairy"
+    assert gpay.amount == 350
+    assert gpay.expense_date.month == 12
+    assert gpay.expense_date.day == 6
+    assert gpay.expense_date.year != 2020
+
+
+def test_ai_split_exclusion_inclusion_and_natural_hinglish():
+    dheeraj = User(id=1, email="d@example.com", username="dheeraj", full_name="Dheeraj Parat", hashed_password="x")
+    rahul = User(id=2, email="r@example.com", username="rahul", full_name="Rahul Verma", hashed_password="x")
+    amit = User(id=3, email="a@example.com", username="amit", full_name="Amit Sharma", hashed_password="x")
+    member_rows = [
+        {"id": 1, "name": dheeraj.full_name, "username": dheeraj.username, "email": dheeraj.email},
+        {"id": 2, "name": rahul.full_name, "username": rahul.username, "email": rahul.email},
+        {"id": 3, "name": amit.full_name, "username": amit.username, "email": amit.email},
+    ]
+
+    # Exclusion: "bas rahul ko chhor ke sabke liye"
+    msg1 = "kal raat maine 600 ka khana mangwaya tha sabke liye bas rahul ko chhor ke"
+    parsed1 = analyze_receipt_content(supplied_text=msg1)
+    assert parsed1.amount == 600
+    assert parsed1.title is not None
+    payer1, splits1 = ai_router._extract_split_and_payer(msg1, member_rows, dheeraj)
+    assert payer1 == "Dheeraj Parat"
+    assert splits1 == ["Dheeraj Parat", "Amit Sharma"]
+
+    # Inclusion: "bas mere aur rahul ke liye"
+    msg2 = "swiggy se 450 ka pizza order kiya bas mere aur rahul ke liye"
+    parsed2 = analyze_receipt_content(supplied_text=msg2)
+    assert parsed2.amount == 450
+    payer2, splits2 = ai_router._extract_split_and_payer(msg2, member_rows, dheeraj)
+    assert payer2 is None
+    assert splits2 == ["Dheeraj Parat", "Rahul Verma"]
+
+    # Self-only
+    _, splits3 = ai_router._extract_split_and_payer("sirf mere liye 120 coffee", member_rows, dheeraj)
+    assert splits3 == ["Dheeraj Parat"]
+
+
+def test_upi_validation_and_phone_normalization():
+    ok = validate_upi_id("Dheeraj@okicici")
+    assert ok.valid is True
+    assert ok.verified is True
+    assert ok.normalized == "dheeraj@okicici"
+    assert "ICICI" in (ok.psp_name or "")
+
+    bad = validate_upi_id("bad upi")
+    assert bad.valid is False
+
+    assert normalize_phone_number("+91 98765 43210") == "9876543210"
+    assert normalize_phone_number("123") is None
 
 
 def test_ai_chat_answers_questions_locally_and_accepts_long_history(monkeypatch):

@@ -44,13 +44,33 @@ _QUESTION_HINTS = re.compile(
     r"\b(who|what|which|when|how\s+much|how\s+many|total|balance|balances|"
     r"owe|owes|settlement|settle|summary|breakdown|category|categories|"
     r"recent|last|list|show|tell|explain|kitna|kitne|kisko|kisne|kya|"
-    r"hisab|kharch|kharcha|batao|bata|dikhao|kaun)\b|\?",
+    r"hisab|kharch|kharcha|batao|bata|dikhao|kaun|kaha|kab|kaise)\b|\?",
     re.IGNORECASE,
 )
 
 _ADD_EXPENSE_HINTS = re.compile(
     r"\b(add|record|save|log|create|paid|pay|spent|spend|bought|buy|"
-    r"ordered|order|split|kharch\s+kiya|diya|diye|kharida|laya|jodo|jod|likh)\b",
+    r"ordered|order|split|kharch\s+kiya|diya|diye|kharida|laya|liya|"
+    r"mangwaya|bhar\s*diya|order\s*kiya|jodo|jod|likh)\b",
+    re.IGNORECASE,
+)
+
+_EXCLUSION_HINTS = re.compile(
+    r"\b(?:chh?o[dr]\s*ke|chh?o[dr]kar|ke\s+bina|ke\s+alawa|hata\s*ke|"
+    r"hata\s+do|nikal\s+do|except|excluding|exclude|without|other\s+than|"
+    r"leave\s+out|not\s+including|minus|bina)\b",
+    re.IGNORECASE,
+)
+
+_INCLUSION_HINTS = re.compile(
+    r"\b(?:only|just|sirf|bas|split\s+with|split\s+between|between|"
+    r"ke\s+beech|beech|ke\s+liye|share\s+with|among|ham\s+dono|hum\s+dono)\b",
+    re.IGNORECASE,
+)
+
+_SELF_REF_HINTS = re.compile(
+    r"\b(?:me|my|myself|i|mere|mera|meri|mujhe|mujhko|main|mai|maine|"
+    r"hum|ham|apne|khud)\b",
     re.IGNORECASE,
 )
 
@@ -225,9 +245,32 @@ def ai_chat(
             provider=provider,
         )
 
-    draft = _resolve_draft(
-        _draft_from_ai(ai_data), member_rows, current_user.id
-    )
+    if not raw_intent or raw_intent != "answer":
+        draft = _resolve_draft(
+            _draft_from_ai(ai_data), member_rows, current_user.id
+        )
+        # Deterministic safeguard: if the user explicitly wrote an exclusion or
+        # inclusion split clause ("bas rahul ko chhor ke", "sirf mere aur rahul")
+        # and Gemini left split_user_ids empty, apply the deterministic split!
+        inferred_payer, inferred_splits = _extract_split_and_payer(
+            request.message, member_rows, current_user
+        )
+        if not draft.split_user_ids and inferred_splits:
+            draft = _resolve_draft(
+                draft.model_copy(update={"split_with_names": inferred_splits}),
+                member_rows,
+                current_user.id,
+            )
+        if not draft.paid_by_name and inferred_payer:
+            draft = _resolve_draft(
+                draft.model_copy(update={"paid_by_name": inferred_payer}),
+                member_rows,
+                current_user.id,
+            )
+    else:
+        draft = _resolve_draft(
+            _draft_from_ai(ai_data), member_rows, current_user.id
+        )
     missing = _missing_draft_fields(draft)
 
     if raw_intent == "answer" and missing:
@@ -399,24 +442,47 @@ def _chat_with_gemini(
         f"{cat}=₹{amt:.2f}" for cat, amt in sorted(category_totals.items(), key=lambda x: -x[1])
     ) or "(none)"
 
+    draft_context = ""
+    if request.draft is not None:
+        draft_context = (
+            f"\nPending draft currently on screen: title={request.draft.title}, "
+            f"amount={request.draft.amount}, category={request.draft.category}, "
+            f"date={request.draft.expense_date}, paid_by={request.draft.paid_by_name}, "
+            f"split_with={request.draft.split_with_names or 'Everyone'}\n"
+            "If the user is modifying this pending draft (e.g., 'remove Rahul', "
+            "'amount 500', 'only me and Amit', 'paid by Rahul'), return intent='create_expense' "
+            "with the FULL updated expense fields.\n"
+        )
+
     prompt = (
-        "You are RoomieSplit's multilingual expense chat assistant. Understand the "
-        "user's language (Hindi, Hinglish, English and Indian languages) and answer "
-        "concisely and helpfully in that language. Return ONLY JSON with keys "
-        "reply, intent, expense. intent must be answer, create_expense, or needs_details. "
+        "You are RoomieSplit's friendly, natural multilingual expense chat assistant. "
+        "Users talk casually in Hindi, Hinglish, English and Indian languages without "
+        "rigid commands (e.g. 'kal raat 600 ka khana mangwaya bas rahul ko chhor ke'). "
+        "Understand their intent naturally and answer concisely in their language. "
+        "Return ONLY JSON with keys reply, intent, expense. intent must be answer, "
+        "create_expense, or needs_details. "
         "If the user is asking a question about balances, who owes whom, spending totals, "
-        "categories, or past expenses, set intent='answer', expense=null, and answer "
-        "accurately using the room data below. "
-        "If the user is asking to add/record/save a new expense, set intent='create_expense' "
+        "categories, or past expenses, or just chatting/greeting/thanking, set "
+        "intent='answer', expense=null, and answer accurately using the room data below. "
+        "If the user is logging/updating an expense, set intent='create_expense' "
         "(or 'needs_details' if title or amount is missing) and extract a short title, "
         "numeric amount, one of Groceries, Vegetables, Food & Dining, Utilities, Rent, "
         "Household, Snacks, Other, ISO expense_date (today is "
         f"{date.today().isoformat()}), description, paid_by_name, and split_with_names. "
+        "SPLIT RULE: Examine the Room members list carefully. "
+        "- If the user EXCLUDES someone (e.g. 'rahul ko chhor ke', 'except rahul', "
+        "'without rahul', 'rahul ke bina'), put ALL OTHER room members' full names "
+        "in split_with_names (leaving out the excluded person). "
+        "- If the user specifies ONLY certain people (e.g. 'bas mere aur rahul ke liye', "
+        "'only me and rahul', 'split with amit'), put ONLY those exact people's full "
+        "names in split_with_names (include Current user's full name when they say 'me'/'mere'/'main'). "
+        "- If everyone shares equally with no restriction, set split_with_names=[]. "
         "Title must never be the whole user sentence. Missing title or amount must stay null. "
-        "Payer/split names are optional; never invent a person. Do not say an expense was "
-        "already added because the app will ask for confirmation.\n\n"
+        "Never invent a person. Do not say an expense was already added because the app "
+        "will ask for confirmation.\n\n"
         f"Current user: {current_user.full_name} (@{current_user.username}, id={current_user.id})\n"
         f"Requested language: {request.language}\n"
+        f"{draft_context}"
         f"Conversation:\n{history}\nuser: {request.message}\n\n"
         f"Room members:\n{member_rows}\n\n"
         f"Total room expenses: ₹{balances.total_room_expenses:.2f} ({len(all_expenses)} expenses)\n"
@@ -426,6 +492,282 @@ def _chat_with_gemini(
         f"Recent expenses:\n{expense_rows}"
     )
     return gemini_json(prompt)
+
+
+def _member_matches_text(member: dict[str, Any], text: str) -> bool:
+    full = str(member["name"] or "").strip().lower()
+    first = full.split()[0] if full else ""
+    username = str(member.get("username") or "").strip().lower()
+    for token in (full, first, username):
+        if len(token) >= 2 and re.search(rf"\b{re.escape(token)}\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _extract_split_and_payer(
+    message: str,
+    member_rows: list[dict[str, Any]],
+    current_user: User,
+) -> tuple[str | None, list[str]]:
+    """Infer payer name and split_with_names from natural Hinglish/Hindi/English text.
+
+    Handles:
+    - Exclusions: "bas rahul ko chhor ke", "except rahul", "rahul ke bina", "without amit"
+    - Inclusions: "bas mere aur rahul ke liye", "only me and rahul", "split with amit"
+    - Self-only: "only me", "sirf mere liye", "just me"
+    """
+    lower = message.lower()
+    payer_name: str | None = None
+    remaining = message
+
+    self_payer = re.search(
+        r"\b(?:paid\s+by\s+me|by\s+me|maine(?:\s+(?:diya|pay\s+kiya|bhar\s+diya))?|i\s+paid)\b",
+        lower,
+    )
+    if self_payer:
+        payer_name = current_user.full_name
+        remaining = re.sub(
+            r"\b(?:paid\s+by\s+me|by\s+me|maine\s+(?:diya|pay\s+kiya|bhar\s+diya)|maine|i\s+paid)\b",
+            " ",
+            remaining,
+            flags=re.IGNORECASE,
+        )
+    else:
+        for m in member_rows:
+            first = str(m["name"]).strip().split()[0].lower()
+            uname = str(m.get("username") or "").strip().lower()
+            for token in (first, uname):
+                if len(token) < 2:
+                    continue
+                pat = re.compile(
+                    rf"\b(?:paid\s+by|by)\s+{re.escape(token)}\b|"
+                    rf"\b{re.escape(token)}\s+(?:ne\s+(?:diya|pay\s+kiya|bhar\s+diya)|paid)\b",
+                    re.IGNORECASE,
+                )
+                if pat.search(remaining):
+                    payer_name = m["name"]
+                    remaining = pat.sub(" ", remaining)
+                    break
+            if payer_name:
+                break
+
+    rem_lower = remaining.lower()
+
+    # 1. Check EXPLICIT EXCLUSIONS first ("bas rahul ko chhor ke", "except rahul", "rahul ke bina")
+    if _EXCLUSION_HINTS.search(rem_lower):
+        # Extract names mentioned in the exclusion context (whole remaining text if no separate clause)
+        excl_clause = remaining
+        after_excl = re.search(
+            r"\b(?:except|excluding|exclude|without|other\s+than|leave\s+out|not\s+including|minus)\b\s+(.+)$",
+            remaining,
+            re.IGNORECASE,
+        )
+        before_excl = re.search(
+            r"(.+?)\b(?:ko\s+)?(?:chh?o[dr]\s*ke|chh?o[dr]kar|ke\s+bina|ke\s+alawa|hata\s*ke|hata\s+do|nikal\s+do)\b",
+            remaining,
+            re.IGNORECASE,
+        )
+        if after_excl:
+            excl_clause = after_excl.group(1)
+        elif before_excl:
+            # Take trailing segment close to the exclusion keyword (max last 60 chars)
+            excl_clause = before_excl.group(1)[-60:]
+
+        excluded_ids = {
+            m["id"] for m in member_rows if _member_matches_text(m, excl_clause)
+        }
+        if not excluded_ids:
+            excluded_ids = {
+                m["id"] for m in member_rows if _member_matches_text(m, rem_lower)
+            }
+        # Also allow excluding self ("mere alawa", "except me")
+        if re.search(
+            r"\b(?:mere\s+(?:alawa|bina)|mujhe\s+chh?o[dr]|except\s+me|without\s+me|excluding\s+me)\b",
+            rem_lower,
+        ):
+            excluded_ids.add(current_user.id)
+
+        if excluded_ids:
+            included = [m["name"] for m in member_rows if m["id"] not in excluded_ids]
+            if included:
+                return payer_name, included
+
+    # 2. Check SELF-ONLY ("only me", "sirf mere liye", "just me", "khud ke liye")
+    if re.search(
+        r"\b(?:only\s+me|just\s+me|sirf\s+(?:mere|apne)\s+liye|bas\s+mere\s+liye|khud\s+ke\s+liye)\b",
+        rem_lower,
+    ) and not any(_member_matches_text(m, rem_lower) and m["id"] != current_user.id for m in member_rows):
+        return payer_name, [current_user.full_name]
+
+    # 3. Check INCLUSION / SPECIFIC SUBSET ("bas mere aur rahul ke liye", "only me and rahul", "split with rahul")
+    if _INCLUSION_HINTS.search(rem_lower):
+        # Skip if user explicitly said "sabke liye" / "everyone" / "all" without excluding anyone
+        if re.search(r"\b(?:sabke\s+liye|sab\s+ke\s+liye|everyone|all\s+members|sab\s+mein)\b", rem_lower):
+            return payer_name, []
+
+        split_members = [m for m in member_rows if _member_matches_text(m, rem_lower)]
+        split_names = [m["name"] for m in split_members]
+        split_ids = {m["id"] for m in split_members}
+
+        # Include current user when "me"/"mere"/"main"/"split with" is mentioned
+        has_self_ref = bool(_SELF_REF_HINTS.search(rem_lower))
+        has_split_with = bool(re.search(r"\b(?:split\s+with|share\s+with)\b", rem_lower))
+        if (has_self_ref or has_split_with) and current_user.id not in split_ids:
+            split_names.insert(0, current_user.full_name)
+            split_ids.add(current_user.id)
+
+        if split_names:
+            return payer_name, split_names
+
+    return payer_name, []
+
+
+def _handle_pending_draft_followup(
+    *,
+    request: AiChatRequest,
+    db: Session,
+    member_rows: list[dict[str, Any]],
+    current_user: User,
+    is_hindi: bool,
+) -> AiChatResponse | None:
+    draft = request.draft
+    if draft is None or not draft.title or not draft.amount:
+        return None
+
+    msg = request.message.strip()
+    lower = msg.lower()
+
+    # Confirmation phrases -> save immediately
+    if re.fullmatch(
+        r"(?:haan|ha|han|yes|yep|yeah|ok|okay|thik\s+hai|theek\s+hai|done|confirm|"
+        r"add\s+kar\s*do|save\s+kar\s*do|kar\s*do|jod\s+do|add\s+it|save\s+it)[!.\s]*",
+        lower,
+    ):
+        resolved = _resolve_draft(draft, member_rows, current_user.id)
+        duplicate = _find_duplicate(db, request.room_id, resolved)
+        if duplicate is not None:
+            return AiChatResponse(
+                reply=_duplicate_reply(duplicate, request.language),
+                intent="duplicate_warning",
+                draft=resolved,
+                duplicate_expense_id=duplicate.id,
+                duplicate_message="A similar expense already exists for this room.",
+                provider="rules",
+            )
+        created = create_expense(
+            request.room_id,
+            ExpenseCreate(
+                title=resolved.title or "Expense",
+                amount=resolved.amount or 0,
+                category=resolved.category or "Other",
+                expense_date=resolved.expense_date,
+                paid_by_id=resolved.paid_by_id,
+                split_user_ids=resolved.split_user_ids or None,
+                description=resolved.description,
+            ),
+            db,
+            current_user,
+        )
+        return AiChatResponse(
+            reply=(
+                f"जोड़ दिया गया: {created.title} • ₹{created.amount:.0f}!"
+                if is_hindi
+                else f"Saved {created.title} for ₹{created.amount:.2f}!"
+            ),
+            intent="expense_saved",
+            draft=None,
+            provider="rules",
+        )
+
+    is_explicit_edit = bool(
+        re.search(
+            r"^(?:amount|title|naam|category|date|paid\s+by|payer|split|sabko|everyone|all\b)|"
+            r"\b(?:kar\s*do|hata\s*do|nikal\s*do|change|update|edit)\b",
+            lower,
+        )
+    )
+    wants_edit = bool(
+        is_explicit_edit
+        or _EXCLUSION_HINTS.search(lower)
+        or _INCLUSION_HINTS.search(lower)
+        or re.search(
+            r"\b(?:sabko|everyone|all|amount|rs|₹|paid\s+by|payer|category|title|naam|add\s+\w+)\b",
+            lower,
+        )
+    )
+    # Only treat as follow-up if message isn't a brand-new full expense title+amount
+    parsed_new = analyze_receipt_content(supplied_text=msg)
+    if not is_explicit_edit and parsed_new.title and parsed_new.amount:
+        return None
+
+    if not wants_edit:
+        return None
+
+    updated = _resolve_draft(draft, member_rows, current_user.id)
+    changed = False
+
+    # Update amount if mentioned ("amount 500 kar do", "500 kar do")
+    amt_match = re.search(
+        r"(?:₹|rs\.?|inr|amount)?\s*([0-9]{1,6}(?:\.[0-9]{1,2})?)\s*(?:kar\s*do|rs\.?|inr)?",
+        lower,
+    )
+    if amt_match and re.search(r"\b(?:amount|kar\s*do|change|update|₹|rs)\b", lower):
+        val = float(amt_match.group(1))
+        if 0 < val <= 500000:
+            updated = updated.model_copy(update={"amount": val})
+            changed = True
+
+    if re.search(r"\b(?:sabke\s+liye|sabko|everyone|all\s+members|sab\s+mein)\b", lower):
+        updated = updated.model_copy(update={"split_user_ids": [], "split_with_names": []})
+        changed = True
+    else:
+        new_payer, new_splits = _extract_split_and_payer(msg, member_rows, current_user)
+        if new_payer:
+            updated = _resolve_draft(
+                updated.model_copy(update={"paid_by_name": new_payer, "paid_by_id": None}),
+                member_rows,
+                current_user.id,
+            )
+            changed = True
+        if new_splits:
+            # If user says "rahul ko hata do" when existing draft already had a subset, remove from existing subset
+            if _EXCLUSION_HINTS.search(lower) and updated.split_user_ids:
+                to_exclude = {
+                    m["id"] for m in member_rows if _member_matches_text(m, lower)
+                }
+                remaining_ids = [uid for uid in updated.split_user_ids if uid not in to_exclude]
+                remaining_names = [
+                    m["name"] for m in member_rows if m["id"] in remaining_ids
+                ]
+                if remaining_ids:
+                    updated = updated.model_copy(
+                        update={"split_user_ids": remaining_ids, "split_with_names": remaining_names}
+                    )
+                    changed = True
+            else:
+                updated = _resolve_draft(
+                    updated.model_copy(update={"split_user_ids": [], "split_with_names": new_splits}),
+                    member_rows,
+                    current_user.id,
+                )
+                changed = True
+
+    if not changed:
+        return None
+
+    split_label = ", ".join(updated.split_with_names) if updated.split_with_names else "Everyone"
+    reply = (
+        f"अपडेट हो गया: {updated.title} • ₹{updated.amount:.0f} (Split: {split_label})। सेव करने के लिए Add दबाएँ।"
+        if is_hindi
+        else f"Updated draft: {updated.title} • ₹{updated.amount:.0f} (Split: {split_label}). Tap Add to save."
+    )
+    return AiChatResponse(
+        reply=reply,
+        intent="create_expense",
+        missing_fields=[],
+        draft=updated,
+        provider="rules",
+    )
 
 
 def _local_chat_response(
@@ -441,14 +783,36 @@ def _local_chat_response(
     lower = msg.lower()
     is_hindi = _prefers_hindi(msg, request.language)
 
-    # 1. Greetings & help
-    if re.fullmatch(r"(?:hi|hello|hey|namaste|hlo|yo|sup|help|madad)[!.\s?]*", lower):
+    # 0. Follow-up edits or confirmation on an active pending draft
+    followup = _handle_pending_draft_followup(
+        request=request,
+        db=db,
+        member_rows=member_rows,
+        current_user=current_user,
+        is_hindi=is_hindi,
+    )
+    if followup is not None:
+        return followup
+
+    # 1. Greetings, casual chat & help
+    if re.fullmatch(
+        r"(?:hi|hello|hey|namaste|hlo|hlw|yo|sup|help|madad|kya\s+hal|kaise\s+ho|how\s+are\s+you)[!.\s?]*",
+        lower,
+    ):
         reply = (
-            "नमस्ते! आप खर्च जोड़ सकते हैं (जैसे 'Blinkit ₹450 today') या पूछ सकते हैं: "
-            "'kisko kitna dena hai?', 'total kitna kharch hua?', 'aaj ka hisab'।"
+            "नमस्ते! आप मुझसे बिल्कुल नॉर्मल बात कर सकते हैं — जैसे 'kal raat 600 ka khana mangwaya bas rahul ko chhor ke', "
+            "'iss hafte kitna kharch hua?', ya 'kisko kitna dena hai?'।"
             if is_hindi
-            else "Hi! You can ask me things like 'Who owes whom?', 'Total spent this month?', "
-            "'Recent expenses', or add one like 'Blinkit ₹450 paid by me'."
+            else "Hey! Just talk naturally — e.g. 'Ordered 600 dinner last night except Rahul', "
+            "'How much did we spend this week?', or 'Who owes whom?'."
+        )
+        return AiChatResponse(reply=reply, intent="answer", provider="rules")
+
+    if re.fullmatch(r"(?:thanks|thank\s+you|thx|shukriya|dhanyawad|nice|great|awesome|cool|ok|okay)[!.\s]*", lower):
+        reply = (
+            "कोई बात नहीं! कुछ और खर्च जोड़ना हो या हिसाब देखना हो तो बताइए।"
+            if is_hindi
+            else "Anytime! Let me know if you want to log an expense or check balances."
         )
         return AiChatResponse(reply=reply, intent="answer", provider="rules")
 
@@ -459,23 +823,7 @@ def _local_chat_response(
     )
 
     if not looks_like_question and parsed.title and parsed.amount:
-        payer_name = None
-        if re.search(r"\b(?:paid\s+by\s+me|maine\s+diya|by\s+me)\b", lower):
-            payer_name = current_user.full_name
-        else:
-            for m in member_rows:
-                first = m["name"].split()[0].lower()
-                if re.search(rf"\b(?:paid\s+by|by)\s+{re.escape(first)}\b", lower):
-                    payer_name = m["name"]
-                    break
-        split_names = []
-        if re.search(r"\bsplit\s+with\b", lower):
-            for m in member_rows:
-                first = m["name"].split()[0].lower()
-                if re.search(rf"\b{re.escape(first)}\b", lower):
-                    split_names.append(m["name"])
-            if split_names and current_user.full_name not in split_names:
-                split_names.insert(0, current_user.full_name)
+        payer_name, split_names = _extract_split_and_payer(msg, member_rows, current_user)
 
         ai_data = {
             "expense": {
@@ -499,10 +847,11 @@ def _local_chat_response(
                 duplicate_message="A similar expense already exists for this room.",
                 provider="rules",
             )
+        split_label = ", ".join(draft.split_with_names) if draft.split_with_names else "Everyone"
         reply = (
-            f"खर्च तैयार है: {draft.title} • ₹{draft.amount:.0f} ({draft.category or 'Other'})। जोड़ने के लिए Add दबाएँ।"
+            f"खर्च तैयार है: {draft.title} • ₹{draft.amount:.0f} ({draft.category or 'Other'}) • Split: {split_label}। जोड़ने के लिए Add दबाएँ।"
             if is_hindi
-            else f"Prepared draft: {draft.title} for ₹{draft.amount:.0f} ({draft.category or 'Other'}). Tap Add to save it."
+            else f"Prepared draft: {draft.title} for ₹{draft.amount:.0f} ({draft.category or 'Other'}) • Split: {split_label}. Tap Add to save it."
         )
         return AiChatResponse(
             reply=reply,
@@ -541,6 +890,51 @@ def _local_chat_response(
             reply = f"{header}\n" + "\n".join(lines) + my_line
         return AiChatResponse(reply=reply, intent="answer", provider="rules")
 
+    # 3b. Top spender / Biggest expense
+    if re.search(r"\b(sabse\s+jyada|sabse\s+zyada|sabse\s+bada|most|highest|biggest|largest|top\s+spender|max)\b", lower):
+        if not all_expenses:
+            return AiChatResponse(
+                reply="No expenses recorded in this room yet.",
+                intent="answer",
+                provider="rules",
+            )
+        biggest = max(all_expenses, key=lambda e: float(e.amount))
+        top_member = max(balances.member_balances, key=lambda m: float(m.total_paid), default=None)
+        top_line = (
+            f"Top spender: {top_member.user.full_name} (₹{top_member.total_paid:.0f} paid)."
+            if top_member
+            else ""
+        )
+        reply = (
+            f"सबसे बड़ा खर्च: {biggest.title} (₹{biggest.amount:.0f}, {biggest.expense_date.isoformat()})।\n{top_line}"
+            if is_hindi
+            else f"Biggest expense: {biggest.title} (₹{biggest.amount:.0f} on {biggest.expense_date.isoformat()}).\n{top_line}"
+        )
+        return AiChatResponse(reply=reply, intent="answer", provider="rules")
+
+    # 3c. Personal spending ("mera kitna kharch hua", "how much did i spend")
+    if re.search(r"\b(mera|meri|mere|my\s+spend|my\s+share|how\s+much\s+did\s+i)\b", lower):
+        my_bal = next(
+            (m for m in balances.member_balances if m.user_id == current_user.id),
+            None,
+        )
+        if my_bal is not None:
+            status_text = (
+                f"आपको ₹{my_bal.net_balance:.2f} मिलने हैं"
+                if (is_hindi and my_bal.net_balance >= 0)
+                else f"आपको ₹{abs(my_bal.net_balance):.2f} देने हैं"
+                if is_hindi
+                else f"you are owed ₹{my_bal.net_balance:.2f}"
+                if my_bal.net_balance >= 0
+                else f"you owe ₹{abs(my_bal.net_balance):.2f}"
+            )
+            reply = (
+                f"आपने ₹{my_bal.total_paid:.2f} दिए हैं, आपका शेयर ₹{my_bal.total_share:.2f} है, और {status_text}।"
+                if is_hindi
+                else f"You've paid ₹{my_bal.total_paid:.2f}, your share is ₹{my_bal.total_share:.2f}, so {status_text}."
+            )
+            return AiChatResponse(reply=reply, intent="answer", provider="rules")
+
     # 4. Recent / Last expenses
     if re.search(r"\b(recent|last|latest|list|expenses|history|kharida)\b", lower):
         if not all_expenses:
@@ -559,7 +953,7 @@ def _local_chat_response(
             provider="rules",
         )
 
-    # 5. Category / Total / Today / Month / Member spending
+    # 5. Category / Total / Today / Week / Month / Member spending
     if re.search(r"\b(today|aaj)\b", lower):
         today = date.today()
         today_exps = [e for e in all_expenses if e.expense_date == today]
@@ -568,6 +962,17 @@ def _local_chat_response(
             reply = "आज अभी तक कोई खर्च दर्ज नहीं हुआ है।" if is_hindi else "No expenses recorded today yet."
         else:
             reply = f"Today's total: ₹{today_total:.2f} across {len(today_exps)} expense(s)."
+        return AiChatResponse(reply=reply, intent="answer", provider="rules")
+
+    if re.search(r"\b(week|hafta|hafte|7\s*days)\b", lower):
+        week_start = date.today() - timedelta(days=6)
+        week_exps = [e for e in all_expenses if e.expense_date >= week_start]
+        week_total = sum(float(e.amount) for e in week_exps)
+        reply = (
+            f"पिछले 7 दिनों में {len(week_exps)} खर्च हुए, कुल ₹{week_total:.2f}।"
+            if is_hindi
+            else f"Last 7 days total: ₹{week_total:.2f} across {len(week_exps)} expense(s)."
+        )
         return AiChatResponse(reply=reply, intent="answer", provider="rules")
 
     if re.search(r"\b(month|mahina|category|categories|breakdown|total|spent|spend|summary|kitna|kharch|kharcha)\b", lower):

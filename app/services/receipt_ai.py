@@ -183,12 +183,35 @@ _CATEGORY_KEYWORDS = {
 _STRONG_TOTALS = re.compile(
     r"grand\s*total|total\s*amount|net\s*payable|amount\s*paid|"
     r"bill\s*total|total\s*payable|to\s*pay|you\s*paid|"
-    r"amount\s*debited|invoice\s*total|final\s*amount|total\s*due",
+    r"amount\s*debited|debited\s*amount|paid\s*amount|payment\s*of|"
+    r"invoice\s*total|final\s*amount|total\s*due",
     re.IGNORECASE,
 )
 _IGNORE_TOTALS = re.compile(
     r"sub\s*-?\s*total|subtotal|total\s*items|total\s*qty|"
-    r"total\s*quantity|total\s*savings|total\s*discount|taxable|gstin",
+    r"total\s*quantity|total\s*savings|total\s*discount|taxable|gstin|"
+    r"available\s*balance|avl\.?\s*bal|cashback|reward",
+    re.IGNORECASE,
+)
+_UPI_CONTEXT = re.compile(
+    r"(?:\b(?:paid\s+to|payment\s+to|sent\s+to|transferred\s+to|"
+    r"payment\s+successful|paid\s+successfully|transaction\s+successful|"
+    r"money\s+sent|sent\s+successfully|payment\s+completed|payment\s+done|"
+    r"debited\s+from|debited|banking\s+name|upi\s+transaction\s+id|"
+    r"upi\s+ref|upi\s+id|utr|pay\s+again|gpay|g\s*pay|google\s*pay|"
+    r"phonepe|paytm|bhim|cred|amazon\s*pay|fampay|whatsapp\s*pay)\b|"
+    r"@(?:ok[a-z]+|ybl|ibl|axl|paytm|ptsbi|pthdfc|ptaxis|ptys|"
+    r"sbi|icici|hdfcbank|upi|axisbank|kotak)\b)",
+    re.IGNORECASE,
+)
+_METADATA_OR_BANK = re.compile(
+    r"(?:\b(?:utr|ref(?:\s*no)?|txn\s*id|transaction\s*id|order\s*id|"
+    r"upi\s*(?:id|ref|transaction\s*id)|a/c|account|avl\.?\s*bal|"
+    r"available\s*bal(?:ance)?|balance|cashback|reward|gstin|"
+    r"state\s+bank|hdfc\s+bank|icici\s+bank|axis\s+bank|kotak|"
+    r"punjab\s+national|bank\s+of|canara\s+bank|union\s+bank|"
+    r"yes\s+bank|indusind|idfc)\b|xxxx|\+91|"
+    r"\d{1,2}:\d{2}\s*(?:am|pm)?\b|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
     re.IGNORECASE,
 )
 _CURRENCY_AMOUNT = re.compile(
@@ -275,10 +298,13 @@ def _extract_pdf_text(data: bytes) -> str:
 
 def _extract_image_text(data: bytes) -> str:
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
         import pytesseract
 
-        return pytesseract.image_to_string(Image.open(BytesIO(data))).strip()
+        image = ImageOps.exif_transpose(Image.open(BytesIO(data)))
+        if image.mode not in ("RGB", "L"):
+            image = image.convert("RGB")
+        return pytesseract.image_to_string(image).strip()
     except Exception as exc:  # OCR binary is optional on cloud deployments.
         logger.debug("Optional image OCR unavailable: %s", exc)
         return ""
@@ -313,6 +339,15 @@ def _rules_analysis(text: str, *, filename: str | None) -> ReceiptAnalysis:
     )
 
 
+def _is_non_amount_number(value: float, raw_token: str) -> bool:
+    digits_only = re.sub(r"[^0-9]", "", raw_token)
+    if len(digits_only) >= 7:
+        return True
+    if 2018 <= value <= 2035 and "." not in raw_token:
+        return True
+    return False
+
+
 def _extract_amount(lines: list[str], full_text: str) -> float | None:
     def valid(raw: str) -> float | None:
         try:
@@ -330,20 +365,29 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
             value = valid(matches[-1].group(1))
             if value is not None:
                 return value
-        matches = list(_PLAIN_AMOUNT.finditer(line))
-        if matches:
-            value = valid(matches[-1].group(1))
-            if value is not None:
-                return value
+        if not _METADATA_OR_BANK.search(line):
+            matches = list(_PLAIN_AMOUNT.finditer(line))
+            if matches:
+                raw_token = matches[-1].group(1)
+                value = valid(raw_token)
+                if value is not None and not _is_non_amount_number(value, raw_token):
+                    return value
 
     for line in reversed(lines):
         if not re.search(r"\btotal\b", line, re.IGNORECASE) or _IGNORE_TOTALS.search(line):
             continue
-        matches = list(_CURRENCY_AMOUNT.finditer(line)) or list(_PLAIN_AMOUNT.finditer(line))
+        matches = list(_CURRENCY_AMOUNT.finditer(line))
         if matches:
             value = valid(matches[-1].group(1))
             if value is not None:
                 return value
+        if not _METADATA_OR_BANK.search(line):
+            matches = list(_PLAIN_AMOUNT.finditer(line))
+            if matches:
+                raw_token = matches[-1].group(1)
+                value = valid(raw_token)
+                if value is not None and not _is_non_amount_number(value, raw_token):
+                    return value
 
     # Command-style chat often puts the amount after the item name:
     # "add Blinkit 450 paid by me" / "record groceries ₹300".
@@ -354,27 +398,84 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
         re.IGNORECASE,
     )
     if command_amount:
-        value = valid(command_amount.group(1))
-        if value is not None:
+        raw_token = command_amount.group(1)
+        value = valid(raw_token)
+        if value is not None and not _is_non_amount_number(value, raw_token):
             return value
 
     # Conversational text often has a plain number without a currency symbol:
-    # "I paid 450 to Blinkit" / "spent 300 on vegetables".
-    conversational_amount = re.search(
-        r"\b(?:paid|pay|spent|spend|cost|amount|for)\s*(?:is|of|was)?\s*"
-        r"(?:₹|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
-        full_text,
-        re.IGNORECASE,
-    )
-    if conversational_amount:
-        value = valid(conversational_amount.group(1))
-        if value is not None:
-            return value
+    # "I paid 450 to Blinkit" / "spent 300 on vegetables" / "600 ka khana".
+    if not _UPI_CONTEXT.search(full_text) or len(lines) <= 2:
+        conversational_amount = re.search(
+            r"\b(?:paid|pay|spent|spend|cost|amount|for)\s*(?:is|of|was)?\s*"
+            r"(?:₹|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
+            full_text,
+            re.IGNORECASE,
+        )
+        if conversational_amount:
+            raw_token = conversational_amount.group(1)
+            value = valid(raw_token)
+            if value is not None and not _is_non_amount_number(value, raw_token):
+                return value
+        hinglish_amount = re.search(
+            r"\b([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\s*"
+            r"(?:rs\.?|inr|rupees?|rupaye|rupaiye|ka|ki|ke|wala|wali)\b",
+            full_text,
+            re.IGNORECASE,
+        )
+        if hinglish_amount:
+            raw_token = hinglish_amount.group(1)
+            value = valid(raw_token)
+            if value is not None and not _is_non_amount_number(value, raw_token):
+                return value
 
-    values = [valid(match.group(1)) for match in _CURRENCY_AMOUNT.finditer(full_text)]
-    values = [value for value in values if value is not None]
+    values = []
+    for line in lines:
+        if _IGNORE_TOTALS.search(line):
+            continue
+        for match in _CURRENCY_AMOUNT.finditer(line):
+            val = valid(match.group(1))
+            if val is not None:
+                values.append(val)
     if values:
         return max(values)
+
+    # UPI screenshot fallback when OCR drops or garbles the ₹ glyph.
+    if _UPI_CONTEXT.search(full_text):
+        standalone = re.compile(
+            r"^(?:₹|\?|f|r|t|र|rs\.?|inr)?\s*"
+            r"([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]{1,6}(?:\.[0-9]{1,2})?)\s*(?:/-)?$",
+            re.IGNORECASE,
+        )
+        for line in lines[:20]:
+            if not _METADATA_OR_BANK.search(line):
+                phrase = re.search(
+                    r"\b(?:payment\s+of|you\s+paid|paid|sent|debited|amount)\s*(?:is|of)?\s*"
+                    r"(?:₹|\?|f|r|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]{1,6}(?:\.[0-9]{1,2})?)\b",
+                    line,
+                    re.IGNORECASE,
+                )
+                if phrase:
+                    raw_token = phrase.group(1)
+                    val = valid(raw_token)
+                    if val is not None and not _is_non_amount_number(val, raw_token):
+                        return val
+            parts = re.split(r"\s{2,}", line.strip())
+            if len(parts) >= 2:
+                col_match = standalone.match(parts[-1].strip())
+                if col_match:
+                    raw_token = col_match.group(1)
+                    val = valid(raw_token)
+                    if val is not None and not _is_non_amount_number(val, raw_token):
+                        return val
+            if _METADATA_OR_BANK.search(line) or ":" in line or "@" in line or "%" in line:
+                continue
+            m = standalone.match(line.strip())
+            if m:
+                raw_token = m.group(1)
+                val = valid(raw_token)
+                if val is not None and not _is_non_amount_number(val, raw_token):
+                    return val
 
     # Short expense messages without currency symbol:
     # "Blinkit 450", "sabzi 120 today", "450 ka blinkit", "doodh 60"
@@ -402,7 +503,8 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
 
 
 def _extract_date(text: str) -> date | None:
-    current_year = datetime.now().year
+    today = date.today()
+    current_year = today.year
 
     def make(year: int, month: int, day: int) -> date | None:
         if not 2018 <= year <= current_year + 1:
@@ -427,22 +529,49 @@ def _extract_date(text: str) -> date | None:
         if parsed:
             return parsed
 
-    match = re.search(r"\b(\d{1,2})\s+([A-Za-z]{3,9})[,\s]+(20\d{2})\b", text)
-    if match:
+    for match in re.finditer(
+        r"\b(\d{1,2})[ \t-]+([A-Za-z]{3,9})(?:,?[ \t]+|['-])(20\d{2}|\d{2})(?!\s*:)\b",
+        text,
+    ):
         month = _MONTHS.get(match.group(2).lower())
+        year = int(match.group(3))
+        if year < 100:
+            year += 2000
         if month:
-            return make(int(match.group(3)), month, int(match.group(1)))
+            parsed = make(year, month, int(match.group(1)))
+            if parsed:
+                return parsed
 
-    match = re.search(r"\b([A-Za-z]{3,9})\s+(\d{1,2})[,\s]+(20\d{2})\b", text)
-    if match:
+    for match in re.finditer(r"\b([A-Za-z]{3,9})[ \t]+(\d{1,2})[, \t]+(20\d{2})\b", text):
         month = _MONTHS.get(match.group(1).lower())
         if month:
-            return make(int(match.group(3)), month, int(match.group(2)))
+            parsed = make(int(match.group(3)), month, int(match.group(2)))
+            if parsed:
+                return parsed
 
-    if re.search(r"\b(?:today|aaj)\b|आज", text, re.IGNORECASE):
-        return date.today()
+    for short_pat, day_first in (
+        (r"\b(\d{1,2})[ \t]+([A-Za-z]{3,9})\b", True),
+        (r"\b([A-Za-z]{3,9})[ \t]+(\d{1,2})\b", False),
+    ):
+        for match in re.finditer(short_pat, text):
+            month_str = match.group(2 if day_first else 1).lower()
+            day_str = match.group(1 if day_first else 2)
+            month = _MONTHS.get(month_str)
+            if month:
+                parsed = make(current_year, month, int(day_str))
+                if parsed and parsed > today + timedelta(days=7):
+                    parsed = make(current_year - 1, month, int(day_str))
+                if parsed:
+                    return parsed
+
+    if re.search(r"\b(?:parso|day\s+before\s+yesterday)\b|परसों", text, re.IGNORECASE):
+        return today - timedelta(days=2)
     if re.search(r"\byesterday\b|कल", text, re.IGNORECASE):
-        return date.today() - timedelta(days=1)
+        return today - timedelta(days=1)
+    if re.search(r"\b(?:today|aaj|kal\s+nahi)\b|आज", text, re.IGNORECASE):
+        return today
+    if re.search(r"\bkal\b", text, re.IGNORECASE):
+        return today - timedelta(days=1)
     return None
 
 
@@ -456,41 +585,173 @@ def _classify_category(text: str) -> str | None:
     return category if score else None
 
 
-def _extract_title(lines: list[str], filename: str | None) -> str | None:
-    # Conversational inputs often arrive as one long line.  Do not use the
-    # whole sentence as the expense title; pull out the merchant/item phrase.
-    conversational = " ".join(lines[:3])
-    patterns = (
-        r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|aaj|on)\b|$)",
-        r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|on|dated|split)\b|$)",
-        r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday|aaj|kal)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
-        r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
-        r"^\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye)?\s+(?:ka|ki|ke|for|to)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|paid|by|split)\b|$)",
-        r"^\s*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
+def _clean_upi_payee(raw: str) -> str:
+    cleaned = raw.strip()
+    cleaned = re.sub(
+        r"\s*(?:₹|rs\.?|inr)\s*[0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?\s*(?:/-)?$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
     )
-    for pattern in patterns:
-        match = re.search(pattern, conversational, re.IGNORECASE)
-        if match:
-            candidate = re.sub(r"[^\w&' .-]", " ", match.group(1), flags=re.UNICODE)
-            candidate = re.sub(r"\s+", " ", candidate).strip(" .,-")
-            if 2 <= len(candidate) <= 70 and not re.fullmatch(r"[\d .,/-]+", candidate):
-                return candidate
-    noise = re.compile(
-        r"invoice|tax|receipt|order\s*id|invoice\s*no|date|total|amount|"
-        r"payment\s+(successful|failed)|upi|gstin|phone|address|www\.|https?://|"
-        r"^(name|item|description|particulars|qty|quantity|rate|price|unit|remarks?)$",
+    cleaned = re.sub(
+        r"\s{2,}(?:₹|\?|f|r|t|र)?\s*[0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?\s*(?:/-)?$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+(?:at|on)\s+\d.*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+(?:is\s+)?successful\b.*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip(" :-\t")
+
+
+def _extract_upi_payee(lines: list[str], noise: re.Pattern[str]) -> str | None:
+    def valid_payee(text: str) -> bool:
+        lower = text.strip().lower()
+        if len(lower) < 2 or len(lower) > 70:
+            return False
+        if "@" in lower or re.fullmatch(r"[\d\s₹.,:/+()-]+", lower):
+            return False
+        if re.fullmatch(r"\+?\d[\d\s-]{6,}", lower):
+            return False
+        return not noise.search(lower) and not _METADATA_OR_BANK.search(lower)
+
+    labeled = re.compile(
+        r"^(?:paid\s+to|payment\s+to|sent\s+to|transferred\s+to|pay\s+to|"
+        r"banking\s+name|payee\s+name|merchant\s+name|beneficiary|receiver|to)\s*[:\-]\s*(.+)$",
         re.IGNORECASE,
     )
+    spaced = re.compile(
+        r"^(?:paid\s+to|payment\s+to|sent\s+to|transferred\s+to|pay\s+to)\s+(.+)$",
+        re.IGNORECASE,
+    )
+    header_only = re.compile(
+        r"^(?:paid\s+to|payment\s+to|sent\s+to|transferred\s+to|pay\s+to|"
+        r"banking\s+name|payee\s+name|merchant\s+name|to)\s*[:\-]?$",
+        re.IGNORECASE,
+    )
+
+    for idx, line in enumerate(lines):
+        m = labeled.match(line) or spaced.match(line)
+        if m:
+            candidate = _clean_upi_payee(m.group(1))
+            if valid_payee(candidate):
+                return candidate
+        if header_only.match(line):
+            for offset in range(1, 4):
+                if idx + offset >= len(lines):
+                    break
+                nxt = lines[idx + offset].strip()
+                banking = re.match(
+                    r"^(?:banking\s+name|payee\s+name|merchant\s+name)\s*[:\-]\s*(.+)$",
+                    nxt,
+                    re.IGNORECASE,
+                )
+                candidate = _clean_upi_payee(banking.group(1) if banking else nxt)
+                if valid_payee(candidate):
+                    return candidate
+
     for line in lines:
-        cleaned = re.sub(r"[^\w&' .-]", " ", line, flags=re.UNICODE).strip()
-        if 2 <= len(cleaned) <= 70 and not noise.search(cleaned):
-            if not re.fullmatch(r"[\d .,/-]+", cleaned):
+        banking = re.match(
+            r"^(?:banking\s+name|payee\s+name|merchant\s+name)\s*[:\-]\s*(.+)$",
+            line,
+            re.IGNORECASE,
+        )
+        if banking:
+            candidate = _clean_upi_payee(banking.group(1))
+            if valid_payee(candidate):
+                return candidate
+    return None
+
+
+def _extract_title(lines: list[str], filename: str | None) -> str | None:
+    noise = re.compile(
+        r"invoice|tax|receipt|order\s*id|invoice\s*no|date|total|amount|"
+        r"payment\s+(?:successful|completed|done|failed|details)|"
+        r"transaction\s+(?:successful|completed|details|id)|"
+        r"paid\s+successfully|money\s+sent|sent\s+successfully|"
+        r"transfer\s+details|paid\s+to|payment\s+to|sent\s+to|transferred\s+to|"
+        r"debited\s+from|banking\s+name|pay\s+again|split\s+expense|"
+        r"phonepe|google\s*pay|g\s*pay|gpay|paytm|bhim|cred|amazon\s*pay|"
+        r"completed|successful|upi|gstin|phone|address|www\.|https?://|"
+        r"^(?:name|item|description|particulars|qty|quantity|rate|price|unit|remarks?|from)$",
+        re.IGNORECASE,
+    )
+
+    upi_payee = _extract_upi_payee(lines, noise)
+    if upi_payee:
+        return upi_payee
+
+    # Conversational inputs often arrive as one or two lines.  Do not match
+    # conversational rules across multi-line receipt/UPI OCR dumps.
+    if len(lines) <= 2:
+        conversational = " ".join(lines)
+        # Strip trailing split / exclusion / payer clauses before extracting item name.
+        stripped_conv = re.sub(
+            r"\b(?:sabke\s+liye|sab\s+ke\s+liye|except\s+.*|excluding\s+.*|without\s+.*|"
+            r"split\s+(?:with|between|among)\s+.*|share\s+with\s+.*|"
+            r"(?:bas|sirf|only|just)\s+.*?(?:ke\s+liye|chhor\s*ke|chhod\s*ke|chhodkar|ke\s+bina|ke\s+alawa).*|"
+            r"paid\s+by\s+.*|maine\s+(?:diya|pay\s+kiya|bhar\s+diya).*)\s*$",
+            "",
+            conversational,
+            flags=re.IGNORECASE,
+        ).strip()
+        conv_source = stripped_conv or conversational
+        patterns = (
+            r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|aaj|on)\b|$)",
+            r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on|dated|split|for|maine|tha|hai)\b|$)",
+            r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday|aaj|kal|parso)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+            r"\b(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)?\s*(?:ka|ki|ke|for|to)\s+(.+?)(?=\s+(?:mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|diya|kiya|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split)\b|$)",
+            r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
+            r"^\s*(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|\s)*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:laya|liya|mangwaya|kharida|ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, conv_source, re.IGNORECASE)
+            if match:
+                candidate = re.sub(r"[^\w&' .-]", " ", match.group(1), flags=re.UNICODE)
+                candidate = re.sub(
+                    r"^(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|se)\s+",
+                    "",
+                    candidate,
+                    flags=re.IGNORECASE,
+                )
+                candidate = re.sub(
+                    r"\s+(?:mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|diya|kiya|tha|thi|hai|hoon|hu)$",
+                    "",
+                    candidate,
+                    flags=re.IGNORECASE,
+                )
+                candidate = re.sub(r"\s+", " ", candidate).strip(" .,-")
+                if (
+                    2 <= len(candidate) <= 70
+                    and not re.fullmatch(r"[\d .,/-]+", candidate)
+                    and not noise.search(candidate)
+                ):
+                    return candidate.title() if candidate.islower() else candidate
+
+    for line in lines:
+        cleaned = _clean_upi_payee(line)
+        cleaned = re.sub(r"[^\w&' .-]", " ", cleaned, flags=re.UNICODE).strip()
+        if 2 <= len(cleaned) <= 70 and not noise.search(cleaned) and not _METADATA_OR_BANK.search(cleaned):
+            if not re.fullmatch(r"[\d .,/-]+", cleaned) and not re.match(r"^\d{1,2}\s+[A-Za-z]{3,9}\b", cleaned):
                 return cleaned
     if filename:
         base = re.sub(r"\.[^.]+$", "", filename)
-        base = re.sub(r"^(shared_|img_|doc_|scan_|pdf_)\d*[_-]*", "", base, flags=re.I)
         base = re.sub(r"[_-]+", " ", base).strip()
-        if len(base) >= 3 and not base.isdigit():
+        if re.match(
+            r"^(?:screenshot|screen\s*shot|img|pxl|dsc|whatsapp\s*image|wa\d*|shared|doc|scan|pdf|scaled|image\s*picker)\b",
+            base,
+            re.I,
+        ):
+            base = re.sub(
+                r"^(?:screenshot|screen\s*shot|img|pxl|dsc|whatsapp\s*image|wa|shared|doc|scan|pdf|scaled|image\s*picker)\b",
+                "",
+                base,
+                flags=re.I,
+            )
+            base = re.sub(r"\b(?:google\s*pay|gpay|phonepe|paytm|bhim|upi|amazon)\b", " ", base, flags=re.I)
+            base = re.sub(r"\b\d{4,}\b", " ", base)
+        base = re.sub(r"\s+", " ", base).strip()
+        if len(base) >= 3 and not re.fullmatch(r"[\d\s]+", base):
             return base
     return None
 
@@ -539,8 +800,12 @@ def _gemini_analysis(
         "TITLE RULE: title must be only a short merchant, shop, bill, or item name "
         "(for example Blinkit, Electricity bill, Vegetables). Never put the whole "
         "user sentence or receipt text into title. For 'I paid 450 to Blinkit today' "
-        "return title='Blinkit', amount=450. Extract payer and split names only when "
-        "the input clearly says them; otherwise use null or []. "
+        "return title='Blinkit', amount=450. For UPI payment screenshots (Google Pay, "
+        "PhonePe, Paytm, BHIM, Amazon Pay, CRED), extract the payee/recipient/merchant "
+        "name as title (never 'Paid to', 'Payment Successful', 'Transaction Successful', "
+        "or the UPI app name), the paid amount as amount, the transaction date as "
+        "expense_date, and put UTR/UPI Ref in description. Extract payer and split names "
+        "only when the input clearly says them; otherwise use null or []. "
         "Use ISO date YYYY-MM-DD or null; amount is a number or null; never guess "
         "missing values.\n\n"
         f"Filename: {filename or 'unknown'}\n"

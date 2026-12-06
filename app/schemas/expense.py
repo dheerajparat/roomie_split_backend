@@ -20,6 +20,16 @@ class ExpenseCreate(BaseModel):
     paid_by_id: Optional[int] = Field(default=None, description="User who paid. Defaults to current user if omitted")
     split_user_ids: Optional[List[int]] = Field(default=None, description="Roommates sharing this expense. Defaults to all active members if omitted")
 
+
+class ExpenseUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = None
+    amount: Optional[float] = Field(default=None, gt=0)
+    category: Optional[str] = None
+    expense_date: Optional[date] = None
+    paid_by_id: Optional[int] = None
+    split_user_ids: Optional[List[int]] = None
+
 class ExpenseOut(BaseModel):
     id: int
     room_id: int

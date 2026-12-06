@@ -27,6 +27,27 @@ def run_startup_migrations() -> None:
                     )
                 )
 
+            if "upi_id" not in user_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN upi_id VARCHAR(100)"
+                    )
+                )
+
+            if "phone_number" not in user_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN phone_number VARCHAR(20)"
+                    )
+                )
+
+            if "upi_verified" not in user_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE users ADD COLUMN upi_verified BOOLEAN NOT NULL DEFAULT FALSE"
+                    )
+                )
+
         if "settlements" in table_names:
             settlement_columns = {
                 column["name"] for column in inspector.get_columns("settlements")

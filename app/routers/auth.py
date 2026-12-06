@@ -19,11 +19,16 @@ from app.schemas.user import (
     ForgotPasswordResponse,
     MessageResponse,
     ResetPasswordRequest,
+    UpiLookupResponse,
+    UpiProfileUpdate,
+    UpiVerifyRequest,
+    UpiVerifyResponse,
     UserCreate,
     UserLogin,
     UserOut,
     Token,
 )
+from app.services.upi import normalize_phone_number, validate_upi_id
 from app.core.security import (
     create_access_token,
     create_password_reset_token,
@@ -552,4 +557,104 @@ form.addEventListener("submit", async function(event) {{
 
 </html>
 """
+    )
+
+
+@router.get("/me", response_model=UserOut)
+def get_me(current_user: User = Depends(get_current_user)):
+    return UserOut.model_validate(current_user)
+
+
+@router.put("/me/upi", response_model=UserOut)
+def update_my_upi_profile(
+    payload: UpiProfileUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if payload.upi_id is not None:
+        cleaned_upi = payload.upi_id.strip().lower()
+        if cleaned_upi == "":
+            current_user.upi_id = None
+            current_user.upi_verified = False
+        else:
+            check = validate_upi_id(cleaned_upi)
+            if not check.valid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=check.message,
+                )
+            current_user.upi_id = check.normalized
+            current_user.upi_verified = check.verified
+
+    if payload.phone_number is not None:
+        raw_phone = payload.phone_number.strip()
+        if raw_phone == "":
+            current_user.phone_number = None
+        else:
+            normalized_phone = normalize_phone_number(raw_phone)
+            if not normalized_phone:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Please enter a valid 10-digit mobile number.",
+                )
+            current_user.phone_number = normalized_phone
+
+    db.commit()
+    db.refresh(current_user)
+    return UserOut.model_validate(current_user)
+
+
+@router.post("/verify-upi", response_model=UpiVerifyResponse)
+def verify_upi(
+    payload: UpiVerifyRequest,
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    check = validate_upi_id(payload.upi_id)
+    return UpiVerifyResponse(
+        valid=check.valid,
+        verified=check.verified,
+        upi_id=check.normalized,
+        psp_name=check.psp_name,
+        message=check.message,
+    )
+
+
+@router.get("/upi-lookup", response_model=UpiLookupResponse)
+def lookup_upi(
+    phone: str | None = None,
+    user_id: int | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    target: User | None = None
+    if user_id is not None:
+        target = db.query(User).filter(User.id == user_id).first()
+    elif phone:
+        norm = normalize_phone_number(phone)
+        if not norm:
+            return UpiLookupResponse(
+                found=False,
+                message="Enter a valid 10-digit phone number to look up saved UPI ID.",
+            )
+        target = db.query(User).filter(User.phone_number == norm).first()
+
+    if target and target.upi_id:
+        check = validate_upi_id(target.upi_id)
+        return UpiLookupResponse(
+            found=True,
+            upi_id=target.upi_id,
+            upi_verified=bool(target.upi_verified or check.verified),
+            full_name=target.full_name,
+            psp_name=check.psp_name,
+            message=f"Found saved UPI ID for {target.full_name}.",
+        )
+
+    return UpiLookupResponse(
+        found=False,
+        full_name=target.full_name if target else None,
+        message=(
+            "No saved UPI ID found for this user. Enter their UPI ID manually (or ask them to save it in Settings)."
+        ),
     )

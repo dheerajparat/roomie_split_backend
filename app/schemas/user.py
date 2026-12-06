@@ -57,9 +57,38 @@ class MessageResponse(BaseModel):
 
 class UserOut(UserBase):
     id: int
+    upi_id: Optional[str] = None
+    phone_number: Optional[str] = None
+    upi_verified: bool = False
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class UpiProfileUpdate(BaseModel):
+    upi_id: Optional[str] = None
+    phone_number: Optional[str] = None
+
+
+class UpiVerifyRequest(BaseModel):
+    upi_id: str
+
+
+class UpiVerifyResponse(BaseModel):
+    valid: bool
+    verified: bool
+    upi_id: str
+    psp_name: Optional[str] = None
+    message: str
+
+
+class UpiLookupResponse(BaseModel):
+    found: bool
+    upi_id: Optional[str] = None
+    upi_verified: bool = False
+    full_name: Optional[str] = None
+    psp_name: Optional[str] = None
+    message: str
 
 class Token(BaseModel):
     access_token: str

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, DateTime
+from sqlalchemy import Boolean, Column, DateTime, Integer, String
 from sqlalchemy.orm import relationship
 from app.db.session import Base
 
@@ -11,6 +11,9 @@ class User(Base):
     username = Column(String(100), unique=True, index=True, nullable=False)
     full_name = Column(String(255), nullable=False)
     hashed_password = Column(String(255), nullable=False)
+    upi_id = Column(String(100), nullable=True)
+    phone_number = Column(String(20), nullable=True, index=True)
+    upi_verified = Column(Boolean, nullable=False, default=False)
     reset_password_token_hash = Column(String(64), nullable=True, index=True)
     reset_password_expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
