@@ -318,6 +318,19 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
             if value is not None:
                 return value
 
+    # Command-style chat often puts the amount after the item name:
+    # "add Blinkit 450 paid by me" / "record groceries ₹300".
+    command_amount = re.search(
+        r"\b(?:add|record|save|log)\b.*?(?:₹|rs\.?|inr)?\s*"
+        r"([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
+        full_text,
+        re.IGNORECASE,
+    )
+    if command_amount:
+        value = valid(command_amount.group(1))
+        if value is not None:
+            return value
+
     # Conversational text often has a plain number without a currency symbol:
     # "I paid 450 to Blinkit" / "spent 300 on vegetables".
     conversational_amount = re.search(
@@ -391,6 +404,7 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
     # whole sentence as the expense title; pull out the merchant/item phrase.
     conversational = " ".join(lines[:3])
     patterns = (
+        r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|on)\b|$)",
         r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for)\s+(.+?)(?=\s+(?:today|yesterday|on|dated)\b|$)",
         r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
         r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
@@ -404,7 +418,8 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
                 return candidate
     noise = re.compile(
         r"invoice|tax|receipt|order\s*id|invoice\s*no|date|total|amount|"
-        r"payment\s+(successful|failed)|upi|gstin|phone|address|www\.|https?://",
+        r"payment\s+(successful|failed)|upi|gstin|phone|address|www\.|https?://|"
+        r"^(name|item|description|particulars|qty|quantity|rate|price|unit|remarks?)$",
         re.IGNORECASE,
     )
     for line in lines:
@@ -579,6 +594,12 @@ def _clean_string(value: Any) -> str | None:
 def _clean_ai_title(value: Any) -> str | None:
     cleaned = _clean_string(value)
     if not cleaned:
+        return None
+    if re.fullmatch(
+        r"(?:name|item|description|particulars|qty|quantity|rate|price|unit|remarks?)",
+        cleaned,
+        re.IGNORECASE,
+    ):
         return None
     # A model occasionally echoes the prompt or the complete message despite
     # the schema.  Keep a useful short label in that case.
