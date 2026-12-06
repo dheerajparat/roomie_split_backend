@@ -10,17 +10,30 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.expense import Expense
 from app.models.membership import MembershipStatus, RoomMembership
+from app.models.room import Room
+from app.models.settlement import Settlement
 from app.models.user import User
+from app.routers.balances import record_settlement, verify_settlement
 from app.routers.deps import get_current_user
-from app.routers.expenses import create_expense
+from app.routers.expenses import create_expense, delete_expense, update_expense
+from app.routers.rooms import update_room_budget
 from app.schemas.ai import (
     AiChatRequest,
     AiChatResponse,
     AiDailySummary,
     AiExpenseDraft,
+    AiPendingAction,
     ReceiptAnalysis,
 )
-from app.schemas.expense import ExpenseCreate
+from app.schemas.balance import SettlementCreate
+from app.schemas.expense import ExpenseCreate, ExpenseUpdate
+from app.schemas.room import RoomBudgetUpdate
+from app.services.ai_assistant import (
+    build_gemini_context_block,
+    build_room_financial_context,
+    handle_structured_or_local_query,
+    prefers_hindi,
+)
 from app.services.calculation import compute_room_balances
 from app.services.gemini_ai import gemini_json
 from app.services.receipt_ai import analyze_receipt_content
@@ -43,14 +56,17 @@ _CHAT_CATEGORIES = {
 _QUESTION_HINTS = re.compile(
     r"\b(who|what|which|when|how\s+much|how\s+many|total|balance|balances|"
     r"owe|owes|settlement|settle|summary|breakdown|category|categories|"
-    r"recent|last|list|show|tell|explain|kitna|kitne|kisko|kisne|kya|"
-    r"hisab|kharch|kharcha|batao|bata|dikhao|kaun|kaha|kab|kaise)\b|\?",
+    r"recent|last|list|show|tell|explain|compare|predict|forecast|detect|identify|"
+    r"analyze|analyse|suggest|recommend|report|graph|chart|budget|savings|trend|"
+    r"pending|due|negative|overpaid|duplicate|duplicates|unusual|dispute|disputes|"
+    r"kitna|kitne|kitni|kisko|kisne|kya|hisab|hisaab|kharch|kharcha|batao|bata|"
+    r"dikhao|banao|kaun|kaunsi|kaunsa|kaha|kahan|kab|kaise|bachat|agar)\b|\?",
     re.IGNORECASE,
 )
 
 _ADD_EXPENSE_HINTS = re.compile(
     r"\b(add|record|save|log|create|paid|pay|spent|spend|bought|buy|"
-    r"ordered|order|split|kharch\s+kiya|diya|diye|kharida|laya|liya|"
+    r"ordered|order|kharch\s+kiya|diya|diye|kharida|laya|liya|"
     r"mangwaya|bhar\s*diya|order\s*kiya|jodo|jod|likh)\b",
     re.IGNORECASE,
 )
@@ -150,9 +166,19 @@ def ai_chat(
             "name": member.user.full_name,
             "username": member.user.username,
             "email": member.user.email,
+            "upi_id": member.user.upi_id,
         }
         for member in members
     ]
+
+    if request.confirm and request.pending_action is not None:
+        return _execute_pending_action(
+            action=request.pending_action,
+            room_id=request.room_id,
+            db=db,
+            current_user=current_user,
+            is_hindi=prefers_hindi(request.message, request.language),
+        )
 
     if request.confirm:
         if request.draft is None:
@@ -202,14 +228,59 @@ def ai_chat(
             provider="rules",
         )
 
+    # Handle natural-language confirmation/cancellation of a pending action
+    if request.pending_action is not None:
+        lower_msg = request.message.strip().lower()
+        is_hi = prefers_hindi(request.message, request.language)
+        if re.fullmatch(
+            r"(?:haan|ha|han|yes|yep|yeah|ok|okay|thik\s+hai|theek\s+hai|done|confirm|kar\s*do)[!.\s]*",
+            lower_msg,
+        ):
+            return _execute_pending_action(
+                action=request.pending_action,
+                room_id=request.room_id,
+                db=db,
+                current_user=current_user,
+                is_hindi=is_hi,
+            )
+        if re.fullmatch(r"(?:no|nahi|nahin|cancel|mat\s+karo|chhodo|stop)[!.\s]*", lower_msg):
+            return AiChatResponse(
+                reply="ठीक है, यह एक्शन कैंसिल कर दिया गया है।" if is_hi else "Cancelled. No changes were made.",
+                intent="answer",
+                provider="rules",
+            )
+
+    room = db.query(Room).filter(Room.id == request.room_id).first()
     all_expenses = (
         db.query(Expense)
         .filter(Expense.room_id == request.room_id)
         .order_by(Expense.expense_date.desc(), Expense.created_at.desc())
         .all()
     )
+    settlements = (
+        db.query(Settlement)
+        .filter(Settlement.room_id == request.room_id)
+        .order_by(Settlement.settled_at.desc())
+        .all()
+    )
     recent = all_expenses[:35]
     balances = compute_room_balances(db, request.room_id)
+    ctx = build_room_financial_context(
+        room=room,
+        member_rows=member_rows,
+        all_expenses=all_expenses,
+        balances=balances,
+        settlements=settlements,
+        current_user=current_user,
+    )
+
+    structured = handle_structured_or_local_query(
+        request=request,
+        ctx=ctx,
+        force_rules_fallback=False,
+    )
+    if structured is not None:
+        return structured
 
     ai_data = _chat_with_gemini(
         request,
@@ -218,6 +289,7 @@ def ai_chat(
         balances=balances,
         all_expenses=all_expenses,
         current_user=current_user,
+        ctx=ctx,
     )
     provider = "gemini" if ai_data else "rules"
     if ai_data is None:
@@ -228,6 +300,7 @@ def ai_chat(
             all_expenses=all_expenses,
             balances=balances,
             current_user=current_user,
+            ctx=ctx,
         )
 
     raw_intent = str(ai_data.get("intent") or "").strip().lower()
@@ -401,6 +474,107 @@ def _active_membership(db: Session, room_id: int, user_id: int) -> RoomMembershi
     )
 
 
+def _execute_pending_action(
+    *,
+    action: AiPendingAction,
+    room_id: int,
+    db: Session,
+    current_user: User,
+    is_hindi: bool,
+) -> AiChatResponse:
+    if action.action_type == "delete_expense":
+        exp_id = action.target_id or int(action.payload.get("expense_id"))
+        delete_expense(room_id, exp_id, db, current_user)
+        title = action.payload.get("title", "expense")
+        return AiChatResponse(
+            reply=(f"'{title}' डिलीट कर दिया गया है।" if is_hindi else f"Deleted '{title}' from room expenses."),
+            intent="action_completed",
+            provider="rules",
+        )
+    if action.action_type == "update_expense":
+        exp_id = action.target_id or int(action.payload.get("expense_id"))
+        updated = update_expense(
+            room_id,
+            exp_id,
+            ExpenseUpdate(
+                category=action.payload.get("category"),
+                title=action.payload.get("title"),
+                amount=action.payload.get("amount"),
+            ),
+            db,
+            current_user,
+        )
+        return AiChatResponse(
+            reply=(
+                f"'{updated.title}' को {updated.category} में अपडेट कर दिया गया है।"
+                if is_hindi
+                else f"Updated '{updated.title}' to category {updated.category}."
+            ),
+            intent="action_completed",
+            provider="rules",
+        )
+    if action.action_type == "set_budget":
+        budget_out = update_room_budget(
+            room_id,
+            RoomBudgetUpdate(
+                monthly_budget=action.payload.get("monthly_budget"),
+                category_budgets=action.payload.get("category_budgets"),
+            ),
+            db,
+            current_user,
+        )
+        if budget_out.monthly_budget is not None and action.payload.get("monthly_budget") is not None:
+            msg_out = (
+                f"मंथली बजट ₹{budget_out.monthly_budget:,.0f} सेव हो गया!"
+                if is_hindi
+                else f"Monthly room budget updated to ₹{budget_out.monthly_budget:,.0f}!"
+            )
+        else:
+            msg_out = (
+                "कैटेगरी बजट सेव हो गया!"
+                if is_hindi
+                else f"Category budget updated: {budget_out.category_budgets}."
+            )
+        return AiChatResponse(
+            reply=msg_out,
+            intent="action_completed",
+            provider="rules",
+        )
+    if action.action_type == "record_settlement":
+        created = record_settlement(
+            room_id,
+            SettlementCreate(
+                receiver_id=int(action.payload["receiver_id"]),
+                amount=float(action.payload["amount"]),
+                notes=action.payload.get("notes") or "Recorded via AI Chat",
+            ),
+            db,
+            current_user,
+        )
+        return AiChatResponse(
+            reply=(
+                f"₹{created.amount:.2f} की सेटलमेंट पेमेंट {created.receiver.full_name} के नाम दर्ज हो गई (कन्फर्मेशन के लिए पेंडिंग)।"
+                if is_hindi
+                else f"Recorded ₹{created.amount:.2f} settlement payment to {created.receiver.full_name} (awaiting their verification)."
+            ),
+            intent="action_completed",
+            provider="rules",
+        )
+    if action.action_type == "verify_settlement":
+        sid = action.target_id or int(action.payload["settlement_id"])
+        verify_settlement(room_id, sid, db, current_user)
+        return AiChatResponse(
+            reply="पेमेंट वेरिफाई हो गई और बैलेंस अपडेट हो गए!" if is_hindi else "Payment verified and room balances updated!",
+            intent="action_completed",
+            provider="rules",
+        )
+    return AiChatResponse(
+        reply="Unsupported action.",
+        intent="answer",
+        provider="rules",
+    )
+
+
 def _chat_with_gemini(
     request: AiChatRequest,
     members: list[dict[str, Any]],
@@ -409,6 +583,7 @@ def _chat_with_gemini(
     balances: Any,
     all_expenses: list[Expense],
     current_user: User,
+    ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not settings.GEMINI_API_KEY or settings.AI_PROVIDER.strip().lower() in {
         "rules", "off", "disabled", "ollama"
@@ -454,19 +629,34 @@ def _chat_with_gemini(
             "with the FULL updated expense fields.\n"
         )
 
+    rich_context = build_gemini_context_block(ctx) if ctx else ""
+
     prompt = (
-        "You are RoomieSplit's friendly, natural multilingual expense chat assistant. "
-        "Users talk casually in Hindi, Hinglish, English and Indian languages without "
-        "rigid commands (e.g. 'kal raat 600 ka khana mangwaya bas rahul ko chhor ke'). "
-        "Understand their intent naturally and answer concisely in their language. "
+        "You are RoomieSplit's intelligent, friendly multilingual financial assistant for roommates. "
+        "Users talk casually in Hindi, Hinglish, English and Indian languages without rigid commands "
+        "(e.g. 'kal raat 600 ka khana mangwaya bas rahul ko chhor ke', 'agar main rahul ko 500 de doon toh mera balance kya hoga?', "
+        "'hum paise kaise save kar sakte hain?', 'duplicate transactions identify karo', 'complete financial health report banao'). "
+        "Understand their intent naturally and answer concisely, helpfully, and accurately in their requested/detected language. "
         "Return ONLY JSON with keys reply, intent, expense. intent must be answer, "
         "create_expense, or needs_details. "
-        "If the user is asking a question about balances, who owes whom, spending totals, "
-        "categories, or past expenses, or just chatting/greeting/thanking, set "
-        "intent='answer', expense=null, and answer accurately using the room data below. "
-        "If the user is logging/updating an expense, set intent='create_expense' "
-        "(or 'needs_details' if title or amount is missing) and extract a short title, "
-        "numeric amount, one of Groceries, Vegetables, Food & Dining, Utilities, Rent, "
+        "MARKDOWN FORMATTING RULE: Format the 'reply' string in clean Markdown! "
+        "You decide the best Markdown layout for each answer:\n"
+        "- Use Markdown tables (`| Col | Col |`) for balance comparisons, category breakdowns, or multi-month reports.\n"
+        "- Use `###` headings, `**bold**` key numbers/names, and `-` bullet lists or numbered steps for summaries & recommendations.\n"
+        "- Use fenced code blocks (```` ``` ````) for ASCII bar charts / visual graphs.\n"
+        "- Use `>` blockquotes for important insights, alerts, or takeaways.\n"
+        "- Keep simple single-fact answers short with `**bold**` highlights.\n"
+        "You support all of these capabilities using the verified room data below:\n"
+        "1. Expense Management: personal & room totals (today, yesterday, this week, this month, last month), top categories, most expensive transaction, personal-only vs shared expenses.\n"
+        "2. Split Math & Calculators: equal splits, weighted/double-share splits (e.g. 2:1:1:1), percentage splits, excluding someone, tax/tip calculations.\n"
+        "3. Roommate Balances & Settlements: who owes whom, minimum transactions plan, negative/overpaid checks, pending approvals, payment history, what-if balance simulations ('if I pay X to Y').\n"
+        "4. Budgets & Projections: configured monthly/category budgets, % used, remaining budget, savings, daily spend/save projections.\n"
+        "5. Bills & Utilities: electricity/internet/rent/gas splits, 3-month comparisons, who should pay next fairly, pending recurring bills, estimated next due dates.\n"
+        "6. Analytics, Smart Advice & Diagnostics: 6-month reports, text bar charts, daily averages, trends, savings tips, duplicate detection, unusual spending spikes, dispute signals, payment behavior, next-month forecast, what-if roommate join/leave/rent-hike simulations, date-specific balances.\n"
+        "GROUNDING RULE: Never invent expenses, amounts, dates, or members. Base all room figures strictly on the data below. "
+        "If the user is asking any question, simulation, calculation, report, or greeting/thanks, set intent='answer', expense=null, and provide a clear, well-formatted reply. "
+        "ONLY if the user is logging/updating a real expense to save (e.g. 'Add Blinkit 450', 'Rahul ne 500 bijli bill pay kiya record karo', 'Mere 1200 rent expense ko 3 logon mein split karo'), set intent='create_expense' "
+        "(or 'needs_details' if title or amount is missing) and extract short title, numeric amount, one of Groceries, Vegetables, Food & Dining, Utilities, Rent, "
         "Household, Snacks, Other, ISO expense_date (today is "
         f"{date.today().isoformat()}), description, paid_by_name, and split_with_names. "
         "SPLIT RULE: Examine the Room members list carefully. "
@@ -489,6 +679,7 @@ def _chat_with_gemini(
         f"Category totals: {category_rows}\n"
         f"Member balances:\n{balance_rows}\n"
         f"Who owes whom:\n{settlement_rows}\n\n"
+        f"{rich_context}\n\n"
         f"Recent expenses:\n{expense_rows}"
     )
     return gemini_json(prompt)
@@ -778,6 +969,7 @@ def _local_chat_response(
     all_expenses: list[Expense],
     balances: Any,
     current_user: User,
+    ctx: dict[str, Any] | None = None,
 ) -> AiChatResponse:
     msg = request.message.strip()
     lower = msg.lower()
@@ -801,10 +993,10 @@ def _local_chat_response(
     ):
         reply = (
             "नमस्ते! आप मुझसे बिल्कुल नॉर्मल बात कर सकते हैं — जैसे 'kal raat 600 ka khana mangwaya bas rahul ko chhor ke', "
-            "'iss hafte kitna kharch hua?', ya 'kisko kitna dena hai?'।"
+            "'iss hafte kitna kharch hua?', 'agar Rahul ko ₹500 doon toh mera balance?', या 'financial health report banao'।"
             if is_hindi
             else "Hey! Just talk naturally — e.g. 'Ordered 600 dinner last night except Rahul', "
-            "'How much did we spend this week?', or 'Who owes whom?'."
+            "'How much did we spend this week?', 'Who owes whom?', or 'Financial health report'."
         )
         return AiChatResponse(reply=reply, intent="answer", provider="rules")
 
@@ -815,6 +1007,31 @@ def _local_chat_response(
             else "Anytime! Let me know if you want to log an expense or check balances."
         )
         return AiChatResponse(reply=reply, intent="answer", provider="rules")
+
+    # 1b. Comprehensive 100+ Question & Calculator Engine
+    if ctx is None:
+        room = db.query(Room).filter(Room.id == request.room_id).first()
+        settlements = (
+            db.query(Settlement)
+            .filter(Settlement.room_id == request.room_id)
+            .order_by(Settlement.settled_at.desc())
+            .all()
+        )
+        ctx = build_room_financial_context(
+            room=room,
+            member_rows=member_rows,
+            all_expenses=all_expenses,
+            balances=balances,
+            settlements=settlements,
+            current_user=current_user,
+        )
+    smart_resp = handle_structured_or_local_query(
+        request=request,
+        ctx=ctx,
+        force_rules_fallback=True,
+    )
+    if smart_resp is not None:
+        return smart_resp
 
     # 2. Check if message looks like an expense creation command first vs a question
     parsed = analyze_receipt_content(supplied_text=msg)

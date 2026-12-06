@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
+import json
 import secrets
-from typing import List
+from typing import Dict, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
@@ -16,11 +17,29 @@ from app.schemas.room import (
     RoomInvitationOut,
     InvitationResponse,
     RoomMembershipOut,
+    RoomBudgetUpdate,
+    RoomBudgetOut,
 )
 from app.schemas.user import UserOut
 from app.routers.deps import get_current_user
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
+
+
+def parse_category_budgets(raw: str | None) -> Dict[str, float]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {
+                str(k): round(float(v), 2)
+                for k, v in parsed.items()
+                if isinstance(v, (int, float)) and float(v) >= 0
+            }
+    except (ValueError, TypeError):
+        pass
+    return {}
 
 @router.post("", response_model=RoomDetailOut, status_code=status.HTTP_201_CREATED)
 def create_room(
@@ -34,6 +53,7 @@ def create_room(
         description=room_in.description,
         room_code=code,
         created_by_id=current_user.id,
+        monthly_budget=round(room_in.monthly_budget, 2) if room_in.monthly_budget is not None else None,
     )
     db.add(db_room)
     db.commit()
@@ -71,6 +91,8 @@ def create_room(
         created_at=db_room.created_at,
         total_members=1,
         my_status=MembershipStatus.ACCEPTED.value,
+        monthly_budget=db_room.monthly_budget,
+        category_budgets=parse_category_budgets(db_room.category_budgets_json),
         memberships=memberships_out,
     )
 
@@ -110,6 +132,8 @@ def list_user_rooms(
                 created_at=r.created_at,
                 total_members=active_count,
                 my_status=m.status,
+                monthly_budget=r.monthly_budget,
+                category_budgets=parse_category_budgets(r.category_budgets_json),
             )
         )
     return results
@@ -234,6 +258,8 @@ def get_room_details(
         created_at=room.created_at,
         total_members=active_count,
         my_status=user_mem.status,
+        monthly_budget=room.monthly_budget,
+        category_budgets=parse_category_budgets(room.category_budgets_json),
         memberships=[
             RoomMembershipOut(
                 id=m.id,
@@ -431,3 +457,76 @@ def remove_room_member(
     db.delete(target_mem)
     db.commit()
     return None
+
+
+@router.get("/{room_id}/budget", response_model=RoomBudgetOut)
+def get_room_budget(
+    room_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    mem = (
+        db.query(RoomMembership)
+        .filter(
+            RoomMembership.room_id == room_id,
+            RoomMembership.user_id == current_user.id,
+            RoomMembership.status == MembershipStatus.ACCEPTED.value,
+        )
+        .first()
+    )
+    if not mem:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not an active member of this room",
+        )
+    room = db.query(Room).filter(Room.id == room_id).first()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+    return RoomBudgetOut(
+        room_id=room.id,
+        monthly_budget=room.monthly_budget,
+        category_budgets=parse_category_budgets(room.category_budgets_json),
+    )
+
+
+@router.put("/{room_id}/budget", response_model=RoomBudgetOut)
+def update_room_budget(
+    room_id: int,
+    budget_in: RoomBudgetUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    mem = (
+        db.query(RoomMembership)
+        .filter(
+            RoomMembership.room_id == room_id,
+            RoomMembership.user_id == current_user.id,
+            RoomMembership.status == MembershipStatus.ACCEPTED.value,
+        )
+        .first()
+    )
+    if not mem:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not an active member of this room",
+        )
+    room = db.query(Room).filter(Room.id == room_id).first()
+    if not room:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Room not found")
+
+    if budget_in.monthly_budget is not None:
+        room.monthly_budget = round(float(budget_in.monthly_budget), 2)
+    if budget_in.category_budgets is not None:
+        existing = parse_category_budgets(room.category_budgets_json)
+        for k, v in budget_in.category_budgets.items():
+            if v is not None and v >= 0:
+                existing[str(k)] = round(float(v), 2)
+        room.category_budgets_json = json.dumps(existing)
+
+    db.commit()
+    db.refresh(room)
+    return RoomBudgetOut(
+        room_id=room.id,
+        monthly_budget=room.monthly_budget,
+        category_budgets=parse_category_budgets(room.category_budgets_json),
+    )

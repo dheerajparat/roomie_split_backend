@@ -74,4 +74,23 @@ def run_startup_migrations() -> None:
                     )
                 )
 
+        if "rooms" in table_names:
+            room_columns = {
+                column["name"] for column in inspector.get_columns("rooms")
+            }
+
+            if "monthly_budget" not in room_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE rooms ADD COLUMN monthly_budget DOUBLE PRECISION"
+                    )
+                )
+
+            if "category_budgets_json" not in room_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE rooms ADD COLUMN category_budgets_json TEXT"
+                    )
+                )
+
         conn.commit()

@@ -215,11 +215,11 @@ _METADATA_OR_BANK = re.compile(
     re.IGNORECASE,
 )
 _CURRENCY_AMOUNT = re.compile(
-    r"(?:₹|rs\.?|inr)\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)",
+    r"(?:₹|rs\.?|inr)\s*([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)",
     re.IGNORECASE,
 )
 _PLAIN_AMOUNT = re.compile(
-    r"([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?|[0-9]+\.[0-9]{1,2}|[0-9]{1,6})"
+    r"([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.[0-9]{1,2})?|[0-9]+\.[0-9]{1,2}|[0-9]{1,6})"
 )
 
 
@@ -393,7 +393,7 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
     # "add Blinkit 450 paid by me" / "record groceries ₹300".
     command_amount = re.search(
         r"\b(?:add|record|save|log)\b.*?(?:₹|rs\.?|inr)?\s*"
-        r"([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
+        r"([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
         full_text,
         re.IGNORECASE,
     )
@@ -408,7 +408,7 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
     if not _UPI_CONTEXT.search(full_text) or len(lines) <= 2:
         conversational_amount = re.search(
             r"\b(?:paid|pay|spent|spend|cost|amount|for)\s*(?:is|of|was)?\s*"
-            r"(?:₹|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
+            r"(?:₹|rs\.?|inr)?\s*([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\b",
             full_text,
             re.IGNORECASE,
         )
@@ -418,7 +418,7 @@ def _extract_amount(lines: list[str], full_text: str) -> float | None:
             if value is not None and not _is_non_amount_number(value, raw_token):
                 return value
         hinglish_amount = re.search(
-            r"\b([0-9]{1,3}(?:,[0-9]{2,3})*(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\s*"
+            r"\b([0-9]{1,3}(?:,[0-9]{2,3})+(?:\.\d{1,2})?|[0-9]+(?:\.\d{1,2})?)\s*"
             r"(?:rs\.?|inr|rupees?|rupaye|rupaiye|ka|ki|ke|wala|wali)\b",
             full_text,
             re.IGNORECASE,
@@ -685,10 +685,11 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
     # conversational rules across multi-line receipt/UPI OCR dumps.
     if len(lines) <= 2:
         conversational = " ".join(lines)
-        # Strip trailing split / exclusion / payer clauses before extracting item name.
+        # Strip trailing split / exclusion / payer / command clauses before extracting item name.
         stripped_conv = re.sub(
             r"\b(?:sabke\s+liye|sab\s+ke\s+liye|except\s+.*|excluding\s+.*|without\s+.*|"
             r"split\s+(?:with|between|among)\s+.*|share\s+with\s+.*|"
+            r"ko\s+\d+\s*(?:logon|log|people|roommates|members).*|"
             r"(?:bas|sirf|only|just)\s+.*?(?:ke\s+liye|chhor\s*ke|chhod\s*ke|chhodkar|ke\s+bina|ke\s+alawa).*|"
             r"paid\s+by\s+.*|maine\s+(?:diya|pay\s+kiya|bhar\s+diya).*)\s*$",
             "",
@@ -697,25 +698,27 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
         ).strip()
         conv_source = stripped_conv or conversational
         patterns = (
-            r"\b(?:add|record|save|log)\s+(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|aaj|on)\b|$)",
-            r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on|dated|split|for|maine|tha|hai)\b|$)",
+            r"\b(?:add|record|save|log)\s+(?!karo\b)(.+?)(?=\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|\s+(?:paid|by|split|for|today|aaj|on|karo|kar\s*do)\b|$)",
+            r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on|dated|split|for|maine|tha|hai|karo)\b|$)",
             r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday|aaj|kal|parso)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
-            r"\b(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)?\s*(?:ka|ki|ke|for|to)\s+(.+?)(?=\s+(?:mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|diya|kiya|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split)\b|$)",
+            r"(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)?\s*(?:ka|ki|ke|for|to)\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)(?=\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|jodo|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split|ko)\b|$)",
+            r"(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)(?=\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|jodo|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split|ko)\b|$)",
             r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
-            r"^\s*(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|\s)*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:laya|liya|mangwaya|kharida|ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
+            r"^\s*(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|mere|mera|meri|\s)*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:laya|liya|mangwaya|kharida|ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
         )
+        stop_words = {"karo", "mere", "mera", "meri", "aaj", "kal", "parso", "expense", "bill", "record", "add", "save", "split"}
         for pattern in patterns:
             match = re.search(pattern, conv_source, re.IGNORECASE)
             if match:
                 candidate = re.sub(r"[^\w&' .-]", " ", match.group(1), flags=re.UNICODE)
                 candidate = re.sub(
-                    r"^(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|se)\s+",
+                    r"^(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|mere|mera|meri|se)\s+",
                     "",
                     candidate,
                     flags=re.IGNORECASE,
                 )
                 candidate = re.sub(
-                    r"\s+(?:mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|diya|kiya|tha|thi|hai|hoon|hu)$",
+                    r"\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|tha|thi|hai|hoon|hu)$",
                     "",
                     candidate,
                     flags=re.IGNORECASE,
@@ -723,6 +726,7 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
                 candidate = re.sub(r"\s+", " ", candidate).strip(" .,-")
                 if (
                     2 <= len(candidate) <= 70
+                    and candidate.lower() not in stop_words
                     and not re.fullmatch(r"[\d .,/-]+", candidate)
                     and not noise.search(candidate)
                 ):

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime
+from sqlalchemy import Column, Integer, String, Text, Float, ForeignKey, DateTime
 from sqlalchemy.orm import relationship
 from app.db.session import Base
 
@@ -11,6 +11,8 @@ class Room(Base):
     description = Column(Text, nullable=True)
     room_code = Column(String(20), unique=True, index=True, nullable=True)
     created_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    monthly_budget = Column(Float, nullable=True)
+    category_budgets_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     # Relationships

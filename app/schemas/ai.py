@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -39,22 +39,47 @@ class AiExpenseDraft(BaseModel):
     split_with_names: list[str] = Field(default_factory=list)
 
 
+class AiPendingAction(BaseModel):
+    action_type: Literal[
+        "delete_expense",
+        "update_expense",
+        "set_budget",
+        "record_settlement",
+        "verify_settlement",
+    ]
+    target_id: Optional[int] = None
+    summary: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
 class AiChatRequest(BaseModel):
     room_id: int
     message: str = Field(min_length=1, max_length=4000)
     language: str = Field(default="auto", max_length=16)
     history: list[AiChatMessage] = Field(default_factory=list, max_length=50)
     draft: Optional[AiExpenseDraft] = None
+    pending_action: Optional[AiPendingAction] = None
     confirm: bool = False
 
 
 class AiChatResponse(BaseModel):
     reply: str
-    intent: Literal["answer", "create_expense", "needs_details", "duplicate_warning"] = "answer"
+    intent: Literal[
+        "answer",
+        "create_expense",
+        "needs_details",
+        "duplicate_warning",
+        "confirm_action",
+        "action_completed",
+        "expense_saved",
+    ] = "answer"
     missing_fields: list[str] = Field(default_factory=list)
     draft: Optional[AiExpenseDraft] = None
+    pending_action: Optional[AiPendingAction] = None
     duplicate_expense_id: Optional[int] = None
     duplicate_message: Optional[str] = None
+    export_data: Optional[str] = None
+    share_text: Optional[str] = None
     provider: str = "rules"
 
 

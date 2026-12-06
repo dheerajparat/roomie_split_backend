@@ -1,11 +1,12 @@
 from datetime import datetime
-from typing import Optional, List
-from pydantic import BaseModel, ConfigDict
+from typing import Dict, Optional, List
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.user import UserOut
 
 class RoomCreate(BaseModel):
     name: str
     description: Optional[str] = None
+    monthly_budget: Optional[float] = Field(default=None, ge=0)
 
 class RoomMembershipOut(BaseModel):
     id: int
@@ -26,8 +27,19 @@ class RoomOut(BaseModel):
     created_at: datetime
     total_members: int = 0
     my_status: Optional[str] = None
+    monthly_budget: Optional[float] = None
+    category_budgets: Dict[str, float] = Field(default_factory=dict)
 
     model_config = ConfigDict(from_attributes=True)
+
+class RoomBudgetUpdate(BaseModel):
+    monthly_budget: Optional[float] = Field(default=None, ge=0)
+    category_budgets: Optional[Dict[str, float]] = None
+
+class RoomBudgetOut(BaseModel):
+    room_id: int
+    monthly_budget: Optional[float] = None
+    category_budgets: Dict[str, float] = Field(default_factory=dict)
 
 class RoomDetailOut(RoomOut):
     memberships: List[RoomMembershipOut] = []

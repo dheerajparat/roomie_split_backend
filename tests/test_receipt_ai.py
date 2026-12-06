@@ -254,3 +254,151 @@ def test_ai_chat_preserves_gemini_answer_intent(monkeypatch):
     assert res.status_code == 200
     assert res.json()["intent"] == "answer"
     assert res.json()["provider"] == "gemini"
+
+
+def test_receipt_ai_parses_four_digit_amounts_and_hinglish_commands():
+    r1 = analyze_receipt_content(supplied_text="Aaj ka ₹250 grocery expense add karo.")
+    assert r1.amount == 250.0
+    assert r1.category == "Groceries"
+    assert r1.title == "Grocery"
+
+    r2 = analyze_receipt_content(supplied_text="Rahul ne ₹500 electricity bill pay kiya, record karo.")
+    assert r2.amount == 500.0
+    assert r2.category == "Utilities"
+    assert r2.title == "Electricity Bill"
+
+    r3 = analyze_receipt_content(supplied_text="Mere ₹1200 rent expense ko 3 logon mein split karo.")
+    assert r3.amount == 1200.0
+    assert r3.category == "Rent"
+    assert r3.title == "Rent"
+
+
+def test_ai_chat_100_questions_and_actions_suite(monkeypatch):
+    from datetime import date, timedelta
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    client = TestClient(app)
+
+    def reg_user(email, username, full_name):
+        r = client.post(
+            "/api/auth/register",
+            json={
+                "email": email,
+                "username": username,
+                "full_name": full_name,
+                "password": "password123",
+            },
+        )
+        assert r.status_code == 201, r.text
+        return r.json()["user"]["id"], {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+    u1_id, h1 = reg_user("dheeraj_suite@example.com", "dheeraj_s", "Dheeraj Parat")
+    u2_id, h2 = reg_user("rahul_suite@example.com", "rahul_s", "Rahul Verma")
+    u3_id, h3 = reg_user("aman_suite@example.com", "aman_s", "Aman Gupta")
+
+    room_id = client.post("/api/rooms", json={"name": "Suite Flat"}, headers=h1).json()["id"]
+    for uname, uh in (("rahul_s", h2), ("aman_s", h3)):
+        inv = client.post(f"/api/rooms/{room_id}/invite", json={"username_or_email": uname}, headers=h1)
+        assert inv.status_code == 200
+        client.post(f"/api/rooms/invitations/{inv.json()['id']}/respond", json={"action": "ACCEPT"}, headers=uh)
+
+    today = date.today()
+    last_m = today.replace(day=1) - timedelta(days=5)
+
+    # Seed expenses across categories & months + duplicate pair
+    for payload, hdr in [
+        ({"title": "Monthly Rent", "amount": 9000, "category": "Rent", "expense_date": today.replace(day=1).isoformat()}, h1),
+        ({"title": "Electricity Bill", "amount": 1200, "category": "Utilities", "expense_date": last_m.isoformat()}, h2),
+        ({"title": "Blinkit Groceries", "amount": 500, "category": "Groceries", "expense_date": today.isoformat()}, h1),
+        ({"title": "Blinkit Groceries", "amount": 500, "category": "Groceries", "expense_date": today.isoformat()}, h1),
+        ({"title": "Swiggy Pizza", "amount": 600, "category": "Food & Dining", "expense_date": today.isoformat()}, h3),
+        ({"title": "Solo Coffee", "amount": 150, "category": "Snacks", "expense_date": today.isoformat(), "split_user_ids": [u1_id]}, h1),
+    ]:
+        resp = client.post(f"/api/rooms/{room_id}/expenses", json=payload, headers=hdr)
+        assert resp.status_code == 201, resp.text
+
+    # Pending settlement from Aman to Dheeraj
+    s_resp = client.post(f"/api/rooms/{room_id}/settle", json={"receiver_id": u1_id, "amount": 300}, headers=h3)
+    assert s_resp.status_code == 201
+
+    def ask(msg, hdr=h1):
+        r = client.post("/api/ai/chat", json={"room_id": room_id, "message": msg}, headers=hdr)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    # Budget API + AI set budget confirmation
+    b_get = client.get(f"/api/rooms/{room_id}/budget", headers=h1)
+    assert b_get.status_code == 200
+    assert b_get.json()["monthly_budget"] is None
+
+    set_b = ask("Monthly budget ₹15000 set karo")
+    assert set_b["intent"] == "confirm_action"
+    conf_b = client.post(
+        "/api/ai/chat",
+        json={"room_id": room_id, "message": "Confirm", "pending_action": set_b["pending_action"], "confirm": True},
+        headers=h1,
+    )
+    assert conf_b.status_code == 200
+    assert conf_b.json()["intent"] == "action_completed"
+    assert client.get(f"/api/rooms/{room_id}/budget", headers=h1).json()["monthly_budget"] == 15000.0
+
+    # Sample checks across all 10 categories
+    assert "9,000" in ask("Sabse expensive transaction kaunsa tha?")["reply"]
+    assert "400.00" in ask("₹1200 ka bill 3 roommates mein equally split karo.")["reply"]
+    assert "800.00" in ask("₹2000 ka bill 4 logon mein split karo, lekin ek person ka share double hona chahiye.")["reply"]
+    assert "166.67" in ask("Agar main ₹500 pay karta hoon toh baaki log kitna denge?")["reply"]
+    assert "500.00" in ask("₹1000 ko 50% 30% 20% mein split karo")["reply"]
+    assert "Rahul Verma" in ask("Agar main Rahul ko ₹500 de doon toh mera balance kya hoga?")["reply"]
+    assert "2" in ask("Sabka hisaab clear karne ke liye minimum transactions kitni hongi?")["reply"]
+    assert "15,000" in ask("Is month ka total budget kitna hai?")["reply"]
+    assert "6,000" in ask("Agar daily ₹200 kharch karein toh monthly expense kitna hoga?")["reply"]
+    assert "18,250" in ask("Agar hum daily ₹50 save karein toh yearly savings kitni hogi?")["reply"]
+    assert "Electricity" in ask("Last month ka electricity bill kitna tha?")["reply"]
+    assert "Last 3 months" in ask("Pichhle 3 months ke electricity bills compare karo.")["reply"]
+    assert "█" in ask("Monthly expense graph generate karo.")["reply"]
+    assert "6-Month Financial Report" in ask("Pichhle 6 months ka financial report banao.")["reply"]
+    assert "Blinkit Groceries" in ask("Duplicate transactions identify karo.")["reply"]
+    assert "Financial Health Report" in ask("Hamare group ka complete financial health report banao.")["reply"]
+    assert "11,000" in ask("Agar rent ₹2000 increase ho jaye toh sabka share kitna hoga?")["reply"]
+
+    # Export CSV & Payment Reminder
+    exp_res = ask("Is month ke saare expenses export karo.")
+    assert exp_res["export_data"] and "Monthly Rent" in exp_res["export_data"]
+    rem_res = ask("Rahul ko pending payment reminder bhejo.")
+    assert rem_res["share_text"] and "Rahul" in rem_res["share_text"]
+
+    # Recategorize grocery ₹500 to Food & Dining + confirm
+    move_res = ask("₹500 grocery expense ko food category mein move karo.")
+    assert move_res["intent"] == "confirm_action"
+    assert move_res["pending_action"]["action_type"] == "update_expense"
+    move_conf = client.post(
+        "/api/ai/chat",
+        json={"room_id": room_id, "message": "yes", "pending_action": move_res["pending_action"], "confirm": True},
+        headers=h1,
+    )
+    assert move_conf.status_code == 200
+    assert "Food & Dining" in move_conf.json()["reply"]
+
+    # Verify Aman's ₹300 settlement via chat
+    ver_res = ask("Aman ko ₹300 payment received mark karo.")
+    assert ver_res["intent"] == "confirm_action"
+    assert ver_res["pending_action"]["action_type"] == "verify_settlement"
+    ver_conf = client.post(
+        "/api/ai/chat",
+        json={"room_id": room_id, "message": "Confirm", "pending_action": ver_res["pending_action"], "confirm": True},
+        headers=h1,
+    )
+    assert ver_conf.status_code == 200
+    assert ver_conf.json()["intent"] == "action_completed"
+
+    # Delete last transaction + confirm
+    del_res = ask("Last transaction delete karo.")
+    assert del_res["intent"] == "confirm_action"
+    assert del_res["pending_action"]["action_type"] == "delete_expense"
+    del_conf = client.post(
+        "/api/ai/chat",
+        json={"room_id": room_id, "message": "Confirm", "pending_action": del_res["pending_action"], "confirm": True},
+        headers=h1,
+    )
+    assert del_conf.status_code == 200
+    assert del_conf.json()["intent"] == "action_completed"
