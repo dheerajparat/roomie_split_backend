@@ -5,7 +5,7 @@ from app.core.config import settings
 from app.db.session import engine, Base
 from app.db.migrations import run_startup_migrations
 import app.models  # Ensure all models are registered
-from app.routers import auth, rooms, expenses, balances
+from app.routers import ai, auth, rooms, expenses, balances
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -37,6 +37,7 @@ app.include_router(auth.router, prefix=settings.API_V1_STR)
 app.include_router(rooms.router, prefix=settings.API_V1_STR)
 app.include_router(expenses.router, prefix=settings.API_V1_STR)
 app.include_router(balances.router, prefix=settings.API_V1_STR)
+app.include_router(ai.router, prefix=settings.API_V1_STR)
 
 @app.get("/health")
 def health_check():
