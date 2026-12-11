@@ -74,6 +74,32 @@ def run_startup_migrations() -> None:
                     )
                 )
 
+            if "status" not in settlement_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE settlements ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'PENDING'"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "UPDATE settlements SET status = 'APPROVED' WHERE is_verified = TRUE"
+                    )
+                )
+
+            if "payment_mode" not in settlement_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE settlements ADD COLUMN payment_mode VARCHAR(20)"
+                    )
+                )
+
+            if "denied_reason" not in settlement_columns:
+                conn.execute(
+                    text(
+                        "ALTER TABLE settlements ADD COLUMN denied_reason VARCHAR(255)"
+                    )
+                )
+
         if "rooms" in table_names:
             room_columns = {
                 column["name"] for column in inspector.get_columns("rooms")

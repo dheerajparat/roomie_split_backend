@@ -217,17 +217,55 @@ def test_ai_chat_answers_questions_locally_and_accepts_long_history(monkeypatch)
 
 
 def test_ai_chat_preserves_gemini_answer_intent(monkeypatch):
+    from app.services import gemini_ai
+
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(settings, "AI_PROVIDER", "auto")
-    monkeypatch.setattr(
-        ai_router,
-        "gemini_json",
-        lambda *args, **kwargs: {
-            "reply": "Total spending is ₹450.",
-            "intent": "answer",
-            "expense": None,
-        },
-    )
+
+    calls: list[dict] = []
+
+    def fake_post(model, payload, *, api_key, timeout):
+        calls.append(payload)
+        if len(calls) == 1:
+            return (
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "get_balances_and_settlements",
+                                            "args": {},
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+                False,
+            )
+        return (
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": "### Total Spending\n**Total:** `₹450.00`"
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            False,
+        )
+
+    monkeypatch.setattr(gemini_ai, "_post_generate_content", fake_post)
 
     client = TestClient(app)
     reg = client.post(
@@ -254,6 +292,8 @@ def test_ai_chat_preserves_gemini_answer_intent(monkeypatch):
     assert res.status_code == 200
     assert res.json()["intent"] == "answer"
     assert res.json()["provider"] == "gemini"
+    assert "450" in res.json()["reply"]
+    assert len(calls) == 2
 
 
 def test_receipt_ai_parses_four_digit_amounts_and_hinglish_commands():
@@ -402,3 +442,166 @@ def test_ai_chat_100_questions_and_actions_suite(monkeypatch):
     )
     assert del_conf.status_code == 200
     assert del_conf.json()["intent"] == "action_completed"
+
+
+def test_settlement_online_offline_approve_and_deny_flow(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    client = TestClient(app)
+
+    ram = client.post(
+        "/api/auth/register",
+        json={
+            "email": "ram@example.com",
+            "username": "ram_user",
+            "full_name": "Ram Sharma",
+            "password": "password123",
+            "upi_id": "ram@okicici",
+        },
+    ).json()
+    shyam = client.post(
+        "/api/auth/register",
+        json={
+            "email": "shyam@example.com",
+            "username": "shyam_user",
+            "full_name": "Shyam Verma",
+            "password": "password123",
+        },
+    ).json()
+    h_ram = {"Authorization": f"Bearer {ram['access_token']}"}
+    h_shyam = {"Authorization": f"Bearer {shyam['access_token']}"}
+
+    room_id = client.post("/api/rooms", json={"name": "Hostel 12"}, headers=h_ram).json()["id"]
+    client.post(f"/api/rooms/{room_id}/invite", json={"username_or_email": "shyam_user"}, headers=h_ram)
+    inv_id = client.get("/api/rooms/invitations/pending", headers=h_shyam).json()[0]["membership_id"]
+    client.post(f"/api/rooms/invitations/{inv_id}/respond", json={"action": "ACCEPT"}, headers=h_shyam)
+
+    # Ram paid ₹1000 split equally -> Shyam owes Ram ₹500
+    client.post(
+        f"/api/rooms/{room_id}/expenses",
+        json={"title": "Wifi Bill", "amount": 1000.0, "category": "Utilities"},
+        headers=h_ram,
+    )
+
+    # 1. Shyam marks an ONLINE_UPI payment -> Ram receives notification
+    s1 = client.post(
+        f"/api/rooms/{room_id}/settle",
+        json={
+            "receiver_id": ram["user"]["id"],
+            "amount": 500.0,
+            "payment_mode": "ONLINE_UPI",
+            "notes": "Paid via UPI app",
+        },
+        headers=h_shyam,
+    )
+    assert s1.status_code == 201
+    s1_id = s1.json()["id"]
+    assert s1.json()["status"] == "PENDING"
+    assert s1.json()["payment_mode"] == "ONLINE_UPI"
+
+    pending_ram = client.get("/api/rooms/settlements/pending", headers=h_ram).json()
+    assert len(pending_ram) == 1
+    assert pending_ram[0]["settlement_id"] == s1_id
+    assert pending_ram[0]["payment_mode"] == "ONLINE_UPI"
+
+    # 2. Ram denies settlement because payment did not arrive
+    deny_res = client.post(
+        f"/api/rooms/{room_id}/settlements/{s1_id}/deny",
+        json={"reason": "Payment not received in bank"},
+        headers=h_ram,
+    )
+    assert deny_res.status_code == 200
+    assert deny_res.json()["status"] == "DENIED"
+    assert deny_res.json()["is_verified"] is False
+    assert client.get("/api/rooms/settlements/pending", headers=h_ram).json() == []
+    denied_shyam = client.get("/api/rooms/settlements/denied", headers=h_shyam).json()
+    assert len(denied_shyam) == 1
+    assert denied_shyam[0]["status"] == "DENIED"
+
+    # Denied settlement cannot be approved afterward and balance still owes ₹500
+    assert client.post(f"/api/rooms/{room_id}/settlements/{s1_id}/verify", headers=h_ram).status_code == 400
+    bal_before = client.get(f"/api/rooms/{room_id}/balances", headers=h_shyam).json()
+    assert bal_before["suggested_settlements"][0]["amount"] == 500.0
+
+    # 3. Shyam submits OFFLINE_CASH payment and Ram approves -> balances settle to 0
+    s2 = client.post(
+        f"/api/rooms/{room_id}/settle",
+        json={
+            "receiver_id": ram["user"]["id"],
+            "amount": 500.0,
+            "payment_mode": "OFFLINE_CASH",
+            "notes": "Handed cash in room",
+        },
+        headers=h_shyam,
+    )
+    assert s2.status_code == 201
+    s2_id = s2.json()["id"]
+    verify_res = client.post(f"/api/rooms/{room_id}/settlements/{s2_id}/verify", headers=h_ram)
+    assert verify_res.status_code == 200
+    assert verify_res.json()["status"] == "APPROVED"
+    assert verify_res.json()["is_verified"] is True
+
+    bal_after = client.get(f"/api/rooms/{room_id}/balances", headers=h_shyam).json()
+    assert bal_after["suggested_settlements"] == []
+
+
+def test_rice_1125rs_paid_by_dheeraj_not_include_gulshan(monkeypatch):
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    client = TestClient(app)
+
+    dheeraj = client.post(
+        "/api/auth/register",
+        json={
+            "email": "dheeraj@example.com",
+            "username": "dheeraj",
+            "full_name": "Dheeraj",
+            "password": "password123",
+        },
+    ).json()
+    gulshan = client.post(
+        "/api/auth/register",
+        json={
+            "email": "gulshan@example.com",
+            "username": "gulshan",
+            "full_name": "Gulshan",
+            "password": "password123",
+        },
+    ).json()
+    aman = client.post(
+        "/api/auth/register",
+        json={
+            "email": "aman2@example.com",
+            "username": "aman2",
+            "full_name": "Aman",
+            "password": "password123",
+        },
+    ).json()
+
+    h_d = {"Authorization": f"Bearer {dheeraj['access_token']}"}
+    h_g = {"Authorization": f"Bearer {gulshan['access_token']}"}
+    h_a = {"Authorization": f"Bearer {aman['access_token']}"}
+
+    room_id = client.post("/api/rooms", json={"name": "Hostel B"}, headers=h_d).json()["id"]
+    for uname, h_u in [("gulshan", h_g), ("aman2", h_a)]:
+        client.post(f"/api/rooms/{room_id}/invite", json={"username_or_email": uname}, headers=h_d)
+        inv_id = client.get("/api/rooms/invitations/pending", headers=h_u).json()[0]["membership_id"]
+        client.post(f"/api/rooms/invitations/{inv_id}/respond", json={"action": "ACCEPT"}, headers=h_u)
+
+    res = client.post(
+        "/api/ai/chat",
+        json={
+            "room_id": room_id,
+            "message": "1125rs rice paid by dheeraj and not include gulshan",
+        },
+        headers=h_a,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "create_expense", body
+    draft = body["draft"]
+    assert draft["title"] == "Rice"
+    assert draft["amount"] == 1125.0
+    assert draft["category"] == "Groceries"
+    assert draft["paid_by_name"] == "Dheeraj"
+    assert "Dheeraj" in draft["split_with_names"]
+    assert "Aman" in draft["split_with_names"]
+    assert "Gulshan" not in draft["split_with_names"]

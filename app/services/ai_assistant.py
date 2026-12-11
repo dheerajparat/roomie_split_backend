@@ -378,8 +378,13 @@ def build_room_financial_context(
     else:
         suggested_budget = max(5000.0, len(member_rows) * 5000.0)
 
-    verified_settlements = [s for s in settlements if s.is_verified]
-    pending_settlements = [s for s in settlements if not s.is_verified]
+    verified_settlements = [s for s in settlements if s.is_verified or getattr(s, "status", "PENDING") == "APPROVED"]
+    denied_settlements = [s for s in settlements if getattr(s, "status", "PENDING") == "DENIED"]
+    pending_settlements = [
+        s
+        for s in settlements
+        if not s.is_verified and getattr(s, "status", "PENDING") != "DENIED"
+    ]
 
     return {
         "today": today,
@@ -417,6 +422,7 @@ def build_room_financial_context(
         "category_budgets": category_budgets,
         "suggested_budget": suggested_budget,
         "verified_settlements": verified_settlements,
+        "denied_settlements": denied_settlements,
         "pending_settlements": pending_settlements,
         "member_rows": member_rows,
         "all_expenses": all_expenses,
@@ -2396,7 +2402,14 @@ def _handle_balance_and_settlement_queries(
 
     # Q16: "Rahul aur Aman ka share calculate karo" (specific mentioned member(s))
     mentioned = _find_mentioned_members(member_rows, msg)
-    if mentioned and re.search(r"\b(?:share|balance|hisab|paid|kitna|upi)\b", lower):
+    has_expense_cmd_marker = bool(
+        _extract_rupee_amount(msg) is not None
+        and re.search(
+            r"\b(?:paid\s+by|by|add|record|save|log|not\s+includ(?:e|ing)|except|excluding|exclude|without)\b",
+            lower,
+        )
+    )
+    if mentioned and not has_expense_cmd_marker and re.search(r"\b(?:share|balance|hisab|paid|kitna|upi)\b", lower):
         if re.search(r"\bupi\b", lower):
             lines = [
                 f"• {m['name']}: {m.get('upi_id') or 'UPI ID not added yet'}"

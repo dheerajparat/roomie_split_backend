@@ -687,8 +687,9 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
         conversational = " ".join(lines)
         # Strip trailing split / exclusion / payer / command clauses before extracting item name.
         stripped_conv = re.sub(
-            r"\b(?:sabke\s+liye|sab\s+ke\s+liye|except\s+.*|excluding\s+.*|without\s+.*|"
-            r"split\s+(?:with|between|among)\s+.*|share\s+with\s+.*|"
+            r"\b(?:sabke\s+liye|sab\s+ke\s+liye|except\s+.*|excluding\s+.*|exclude\s+.*|"
+            r"(?:and\s+)?(?:not\s+includ(?:e|ing)|don'?t\s+include|do\s+not\s+include)\s+.*|"
+            r"without\s+.*|split\s+(?:with|between|among)\s+.*|share\s+with\s+.*|"
             r"ko\s+\d+\s*(?:logon|log|people|roommates|members).*|"
             r"(?:bas|sirf|only|just)\s+.*?(?:ke\s+liye|chhor\s*ke|chhod\s*ke|chhodkar|ke\s+bina|ke\s+alawa).*|"
             r"paid\s+by\s+.*|maine\s+(?:diya|pay\s+kiya|bhar\s+diya).*)\s*$",
@@ -702,7 +703,7 @@ def _extract_title(lines: list[str], filename: str | None) -> str | None:
             r"\b(?:paid|pay|spent|sent|debited)\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s+(?:to|at|for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on|dated|split|for|maine|tha|hai|karo)\b|$)",
             r"\b(?:bought|buy|ordered)\s+(.+?)(?=\s+(?:for|at|from|on|today|yesterday|aaj|kal|parso)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
             r"(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye)?\s*(?:ka|ki|ke|for|to)\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)(?=\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|jodo|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split|ko)\b|$)",
-            r"(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)(?=\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|jodo|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split|ko)\b|$)",
+            r"(?:(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?|[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?|rupaye|rupaiye))\s+([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)(?=\s+(?:expense|mangwaya|order\s*kiya|laya|liya|kharida|bhar\s*diya|pay\s*kiya|diya|kiya|add\s+karo|record\s+karo|save\s+karo|karo|jodo|today|yesterday|aaj|kal|parso|tha|thi|hai|hoon|hu|paid|by|split|ko)\b|$)",
             r"\b(?:for|on)\s+(.+?)(?=\s+(?:today|yesterday|aaj|kal|parso|on)\b|\s+(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b|$)",
             r"^\s*(?:bhai|yaar|dosto|aaj|kal|parso|subah|raat|sham|maine|humne|mere|mera|meri|\s)*([A-Za-z\u0900-\u097F][A-Za-z0-9\u0900-\u097F &'.-]{1,45}?)\s+(?:laya|liya|mangwaya|kharida|ka|ki|ke|for)?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d+)?\b",
         )

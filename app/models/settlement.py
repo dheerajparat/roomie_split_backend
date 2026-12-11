@@ -14,7 +14,10 @@ class Settlement(Base):
     settled_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     notes = Column(String(255), nullable=True)
 
-    # Verification fields — receiver confirms they got the money
+    # Verification fields — receiver confirms or denies receipt of payment
+    status = Column(String(20), default="PENDING", nullable=False)  # PENDING, APPROVED, DENIED
+    payment_mode = Column(String(20), nullable=True)  # ONLINE_UPI, OFFLINE_CASH
+    denied_reason = Column(String(255), nullable=True)
     is_verified = Column(Boolean, default=False, nullable=False)
     verified_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     verified_at = Column(DateTime, nullable=True)

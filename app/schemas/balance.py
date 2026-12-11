@@ -25,6 +25,12 @@ class SettlementCreate(BaseModel):
     receiver_id: int
     amount: float = Field(..., gt=0)
     notes: Optional[str] = None
+    payment_mode: Optional[str] = None  # ONLINE_UPI or OFFLINE_CASH
+
+
+class SettlementDenyIn(BaseModel):
+    reason: Optional[str] = None
+
 
 class SettlementOut(BaseModel):
     id: int
@@ -36,6 +42,9 @@ class SettlementOut(BaseModel):
     amount: float
     settled_at: datetime
     notes: Optional[str]
+    status: str = "PENDING"
+    payment_mode: Optional[str] = None
+    denied_reason: Optional[str] = None
     is_verified: bool = False
     verified_by_id: Optional[int] = None
     verified_at: Optional[datetime] = None
@@ -47,14 +56,20 @@ class SettlementNotificationOut(BaseModel):
     room_id: int
     room_name: str
     payer: UserOut
+    receiver: Optional[UserOut] = None
     amount: float
     settled_at: datetime
     notes: Optional[str] = None
+    status: str = "PENDING"
+    payment_mode: Optional[str] = None
+    denied_reason: Optional[str] = None
 
 class SettlementVerifyOut(BaseModel):
     id: int
+    status: str = "APPROVED"
     is_verified: bool
     verified_by_id: int
     verified_at: datetime
+    denied_reason: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)

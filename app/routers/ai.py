@@ -13,7 +13,7 @@ from app.models.membership import MembershipStatus, RoomMembership
 from app.models.room import Room
 from app.models.settlement import Settlement
 from app.models.user import User
-from app.routers.balances import record_settlement, verify_settlement
+from app.routers.balances import deny_settlement, record_settlement, verify_settlement
 from app.routers.deps import get_current_user
 from app.routers.expenses import create_expense, delete_expense, update_expense
 from app.routers.rooms import update_room_budget
@@ -25,7 +25,7 @@ from app.schemas.ai import (
     AiPendingAction,
     ReceiptAnalysis,
 )
-from app.schemas.balance import SettlementCreate
+from app.schemas.balance import SettlementCreate, SettlementDenyIn
 from app.schemas.expense import ExpenseCreate, ExpenseUpdate
 from app.schemas.room import RoomBudgetUpdate
 from app.services.ai_assistant import (
@@ -34,6 +34,7 @@ from app.services.ai_assistant import (
     handle_structured_or_local_query,
     prefers_hindi,
 )
+from app.services.ai_tools import run_gemini_agent
 from app.services.calculation import compute_room_balances
 from app.services.gemini_ai import gemini_json
 from app.services.receipt_ai import analyze_receipt_content
@@ -74,7 +75,8 @@ _ADD_EXPENSE_HINTS = re.compile(
 _EXCLUSION_HINTS = re.compile(
     r"\b(?:chh?o[dr]\s*ke|chh?o[dr]kar|ke\s+bina|ke\s+alawa|hata\s*ke|"
     r"hata\s+do|nikal\s+do|except|excluding|exclude|without|other\s+than|"
-    r"leave\s+out|not\s+including|minus|bina)\b",
+    r"leave\s+out|not\s+including|not\s+include|don'?t\s+include|do\s+not\s+include|"
+    r"minus|bina)\b",
     re.IGNORECASE,
 )
 
@@ -273,110 +275,63 @@ def ai_chat(
         settlements=settlements,
         current_user=current_user,
     )
+    is_hi = prefers_hindi(request.message, request.language)
+
+    # Preserve quick deterministic yes/haan confirmation on an open draft
+    if request.draft is not None and request.draft.title and request.draft.amount:
+        if re.fullmatch(
+            r"(?:haan|ha|han|yes|yep|yeah|ok|okay|thik\s+hai|theek\s+hai|done|confirm|"
+            r"add\s+kar\s*do|save\s+kar\s*do|kar\s*do|jod\s+do|add\s+it|save\s+it)[!.\s]*",
+            request.message.strip().lower(),
+        ):
+            quick_confirm = _handle_pending_draft_followup(
+                request=request,
+                db=db,
+                member_rows=member_rows,
+                current_user=current_user,
+                is_hindi=is_hi,
+            )
+            if quick_confirm is not None:
+                return quick_confirm
+
+    # Primary NLU-to-Tool-Execution path: send every user query to Gemini first
+    # so Gemini interprets the intent, calls live DB/calculator/action tools,
+    # and formats a Markdown answer.
+    gemini_response = run_gemini_agent(
+        request=request,
+        db=db,
+        ctx=ctx,
+    )
+    if gemini_response is not None:
+        return gemini_response
+
+    # Offline / no-key fallback: full deterministic rules engine + local NLP
+    draft_followup = _handle_pending_draft_followup(
+        request=request,
+        db=db,
+        member_rows=member_rows,
+        current_user=current_user,
+        is_hindi=is_hi,
+    )
+    if draft_followup is not None:
+        return draft_followup
 
     structured = handle_structured_or_local_query(
         request=request,
         ctx=ctx,
-        force_rules_fallback=False,
+        force_rules_fallback=True,
     )
     if structured is not None:
         return structured
 
-    ai_data = _chat_with_gemini(
-        request,
-        member_rows,
-        recent,
-        balances=balances,
+    return _local_chat_response(
+        request=request,
+        db=db,
+        member_rows=member_rows,
         all_expenses=all_expenses,
+        balances=balances,
         current_user=current_user,
         ctx=ctx,
-    )
-    provider = "gemini" if ai_data else "rules"
-    if ai_data is None:
-        return _local_chat_response(
-            request=request,
-            db=db,
-            member_rows=member_rows,
-            all_expenses=all_expenses,
-            balances=balances,
-            current_user=current_user,
-            ctx=ctx,
-        )
-
-    raw_intent = str(ai_data.get("intent") or "").strip().lower()
-    raw_expense = ai_data.get("expense")
-    reply = str(ai_data.get("reply") or "").strip()
-
-    # If Gemini explicitly answered a question and did not propose a new expense,
-    # preserve intent="answer" instead of turning it into "needs_details".
-    if raw_intent == "answer" and not isinstance(raw_expense, dict):
-        return AiChatResponse(
-            reply=reply or "Here is what I found in your room expenses.",
-            intent="answer",
-            missing_fields=[],
-            draft=None,
-            provider=provider,
-        )
-
-    if not raw_intent or raw_intent != "answer":
-        draft = _resolve_draft(
-            _draft_from_ai(ai_data), member_rows, current_user.id
-        )
-        # Deterministic safeguard: if the user explicitly wrote an exclusion or
-        # inclusion split clause ("bas rahul ko chhor ke", "sirf mere aur rahul")
-        # and Gemini left split_user_ids empty, apply the deterministic split!
-        inferred_payer, inferred_splits = _extract_split_and_payer(
-            request.message, member_rows, current_user
-        )
-        if not draft.split_user_ids and inferred_splits:
-            draft = _resolve_draft(
-                draft.model_copy(update={"split_with_names": inferred_splits}),
-                member_rows,
-                current_user.id,
-            )
-        if not draft.paid_by_name and inferred_payer:
-            draft = _resolve_draft(
-                draft.model_copy(update={"paid_by_name": inferred_payer}),
-                member_rows,
-                current_user.id,
-            )
-    else:
-        draft = _resolve_draft(
-            _draft_from_ai(ai_data), member_rows, current_user.id
-        )
-    missing = _missing_draft_fields(draft)
-
-    if raw_intent == "answer" and missing:
-        return AiChatResponse(
-            reply=reply or "Here is what I found in your room expenses.",
-            intent="answer",
-            missing_fields=[],
-            draft=None,
-            provider=provider,
-        )
-
-    duplicate = _find_duplicate(db, request.room_id, draft) if not missing else None
-    if duplicate is not None:
-        return AiChatResponse(
-            reply=_duplicate_reply(duplicate, request.language),
-            intent="duplicate_warning",
-            draft=draft,
-            duplicate_expense_id=duplicate.id,
-            duplicate_message="A similar expense already exists for this room.",
-            provider=provider,
-        )
-
-    intent = "needs_details" if missing else "create_expense"
-    if missing:
-        reply = reply or _missing_reply(missing, request.language)
-    elif not reply or raw_intent == "needs_details":
-        reply = "I found the details. Please review the draft and tap Add."
-    return AiChatResponse(
-        reply=reply,
-        intent=intent,
-        missing_fields=missing,
-        draft=draft,
-        provider=provider,
     )
 
 
@@ -547,6 +502,7 @@ def _execute_pending_action(
                 receiver_id=int(action.payload["receiver_id"]),
                 amount=float(action.payload["amount"]),
                 notes=action.payload.get("notes") or "Recorded via AI Chat",
+                payment_mode=action.payload.get("payment_mode"),
             ),
             db,
             current_user,
@@ -565,6 +521,20 @@ def _execute_pending_action(
         verify_settlement(room_id, sid, db, current_user)
         return AiChatResponse(
             reply="पेमेंट वेरिफाई हो गई और बैलेंस अपडेट हो गए!" if is_hindi else "Payment verified and room balances updated!",
+            intent="action_completed",
+            provider="rules",
+        )
+    if action.action_type == "deny_settlement":
+        sid = action.target_id or int(action.payload["settlement_id"])
+        deny_settlement(
+            room_id,
+            sid,
+            SettlementDenyIn(reason=action.payload.get("reason")),
+            db,
+            current_user,
+        )
+        return AiChatResponse(
+            reply="पेमेंट को Deny मार्क कर दिया गया है।" if is_hindi else "Settlement marked as denied. Balances remain unchanged.",
             intent="action_completed",
             provider="rules",
         )
