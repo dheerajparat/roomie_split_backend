@@ -13,7 +13,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.schemas.ai import ReceiptAnalysis
-from app.services.gemini_ai import gemini_json, sniff_mime_type
+from app.services.gemini_ai import gemini_enabled, gemini_json, sniff_mime_type
 
 logger = logging.getLogger(__name__)
 
@@ -239,12 +239,17 @@ def analyze_receipt_content(
 
     text = (supplied_text or "").strip()
     extraction_provider = "text"
-    is_pdf = (content_type or "").lower() == "application/pdf" or (
-        filename or ""
-    ).lower().endswith(".pdf")
-    is_image = (content_type or "").lower().startswith("image/") or (
-        filename or ""
-    ).lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+    sniffed = sniff_mime_type(file_bytes, content_type)
+    is_pdf = (
+        sniffed == "application/pdf"
+        or (content_type or "").lower() == "application/pdf"
+        or (filename or "").lower().endswith(".pdf")
+    )
+    is_image = (
+        (sniffed or "").startswith("image/")
+        or (content_type or "").lower().startswith("image/")
+        or (filename or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+    )
 
     if not text and file_bytes and is_pdf:
         text = _extract_pdf_text(file_bytes)
@@ -261,22 +266,22 @@ def analyze_receipt_content(
     ai_result = None
     ai_provider = settings.AI_PROVIDER.strip().lower()
     if ai_provider not in {"rules", "off", "disabled"}:
-        if settings.GEMINI_API_KEY and ai_provider != "ollama":
+        if gemini_enabled() and ai_provider != "ollama":
             ai_result = _gemini_analysis(
                 file_bytes=file_bytes,
                 filename=filename,
-                content_type=content_type,
+                content_type=sniffed or content_type,
                 extracted_text=text,
             )
         if ai_result is None and ai_provider in {"auto", "ollama"}:
             ai_result = _ollama_analysis(
                 file_bytes=file_bytes,
                 filename=filename,
-                content_type=content_type,
+                content_type=sniffed or content_type,
                 extracted_text=text,
             )
     if ai_result:
-        provider = "gemini" if settings.GEMINI_API_KEY and ai_provider != "ollama" else "ollama"
+        provider = "gemini" if gemini_enabled() and ai_provider != "ollama" else "ollama"
         return _merge_ai_and_rules(ai_result, rules, raw_text=text, provider=provider)
 
     return rules.model_copy(update={"provider": provider})
@@ -290,7 +295,24 @@ def _extract_pdf_text(data: bytes) -> str:
         pages = []
         for page in reader.pages[:20]:
             pages.append(page.extract_text() or "")
-        return "\n".join(pages).strip()
+        extracted = "\n".join(pages).strip()
+        if len(extracted) >= 20 or not settings.OCR_ENABLED:
+            return extracted
+
+        # Scanned PDF fallback: try OCR on embedded raster images
+        ocr_chunks: list[str] = []
+        for page in reader.pages[:4]:
+            try:
+                images = getattr(page, "images", None) or []
+            except Exception:
+                images = []
+            for img in images[:4]:
+                img_bytes = getattr(img, "data", b"") or b""
+                if img_bytes:
+                    ocr_text = _extract_image_text(img_bytes)
+                    if ocr_text:
+                        ocr_chunks.append(ocr_text)
+        return "\n".join(ocr_chunks).strip() or extracted
     except Exception as exc:  # pragma: no cover - depends on malformed PDFs
         logger.debug("PDF text extraction failed: %s", exc)
         return ""

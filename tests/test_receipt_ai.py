@@ -605,3 +605,84 @@ def test_rice_1125rs_paid_by_dheeraj_not_include_gulshan(monkeypatch):
     assert "Dheeraj" in draft["split_with_names"]
     assert "Aman" in draft["split_with_names"]
     assert "Gulshan" not in draft["split_with_names"]
+
+
+def test_receipt_analyze_pdf_and_image_uploads(monkeypatch):
+    from app.services import gemini_ai
+
+    client = TestClient(app)
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "pdfuser@example.com",
+            "username": "pdfuser",
+            "full_name": "PDF User",
+            "password": "password123",
+        },
+    ).json()
+    headers = {"Authorization": f"Bearer {reg['access_token']}"}
+
+    # 1. Valid minimal PDF upload with selectable text (computed xref offsets)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    stream_text = b"BT /F1 12 Tf 20 200 Td (Electricity Bill Total Amount Rs. 1420 Date: 08 Dec 2026) Tj ET"
+    objs = [
+        b"1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n",
+        b"2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n",
+        b"3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n",
+        f"4 0 obj<< /Length {len(stream_text)} >>stream\n".encode() + stream_text + b"\nendstream endobj\n",
+        b"5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objs:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
+    for off in offsets:
+        buf.extend(f"{off:010d} 00000 n \n".encode())
+    buf.extend(f"trailer<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF".encode())
+    pdf_bytes = bytes(buf)
+    res_pdf = client.post(
+        "/api/ai/receipt/analyze",
+        files={"file": ("bill.pdf", pdf_bytes, "application/pdf")},
+        headers=headers,
+    )
+    assert res_pdf.status_code == 200
+    body_pdf = res_pdf.json()
+    assert body_pdf["amount"] == 1420.0
+    assert body_pdf["category"] == "Utilities"
+    assert "rules+pdf" in body_pdf["provider"]
+
+    # 2. Image / Scanned PDF upload with Gemini Multimodal enabled
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "AI_PROVIDER", "auto")
+    captured_mime = []
+
+    def fake_gemini_json(prompt, *, file_bytes=b"", mime_type=None):
+        captured_mime.append((mime_type, len(file_bytes)))
+        return {
+            "title": "Blinkit",
+            "amount": 645.0,
+            "category": "Groceries",
+            "expense_date": "2026-12-10",
+            "description": "Vegetables & Dairy",
+            "detected_items": ["Milk 60", "Paneer 110"],
+        }
+
+    monkeypatch.setattr(receipt_ai, "gemini_json", fake_gemini_json)
+    # Also ensure gemini_enabled reads settings.GEMINI_API_KEY cleanly
+    assert gemini_ai.gemini_enabled() is True
+
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    res_img = client.post(
+        "/api/ai/receipt/analyze",
+        files={"file": ("photo.bin", fake_jpeg, "application/octet-stream")},
+        headers=headers,
+    )
+    assert res_img.status_code == 200
+    body_img = res_img.json()
+    assert body_img["provider"] == "gemini"
+    assert body_img["title"] == "Blinkit"
+    assert body_img["amount"] == 645.0
+    assert captured_mime[0][0] == "image/jpeg"
