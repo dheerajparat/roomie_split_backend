@@ -37,8 +37,12 @@ def get_current_user(
     if not user.is_active:
         raise AuthenticationError("User account is deactivated")
 
-    token_ver = payload.get("ver")
-    if token_ver is None or int(token_ver) != int(user.token_version or 0):
+    raw_ver = payload.get("ver")
+    try:
+        token_ver = 0 if raw_ver is None else int(raw_ver)
+    except (TypeError, ValueError) as exc:
+        raise AuthenticationError("Could not validate credentials") from exc
+    if token_ver != int(user.token_version or 0):
         raise AuthenticationError("Session has expired or been revoked")
 
     return user

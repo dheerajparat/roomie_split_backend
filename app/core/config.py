@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     # Full connection string (can be overridden in .env)
     DATABASE_URL: Optional[str] = None
+    AUTO_RUN_MIGRATIONS: bool = True
 
     # Server Host & Port
     BACKEND_HOST: str = "0.0.0.0"

@@ -157,3 +157,41 @@ def test_admin_rbac_enforced_on_admin_endpoints(client: TestClient):
         ).status_code
         == 200
     )
+
+
+def test_legacy_jwt_without_ver_allowed_until_session_revoked(client: TestClient):
+    from datetime import datetime, timedelta, timezone
+    from jose import jwt
+    from app.core.config import settings
+
+    auth = _register(client, "legacyjwt@example.com", "legacyjwt_u")
+    uid = auth["user"]["id"]
+    legacy_token = jwt.encode(
+        {
+            "sub": str(uid),
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+        },
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )
+    legacy_headers = {"Authorization": f"Bearer {legacy_token}"}
+
+    # Valid while user.token_version == 0 so existing logged-in mobile users stay connected
+    assert client.get("/api/auth/me", headers=legacy_headers).status_code == 200
+
+    # Malformed non-integer ver claim is rejected cleanly with 401
+    bad_ver_token = jwt.encode(
+        {
+            "sub": str(uid),
+            "type": "access",
+            "ver": "invalid",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+        },
+        settings.SECRET_KEY,
+        algorithm=settings.ALGORITHM,
+    )
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {bad_ver_token}"}).status_code == 401
+
+    # Once logout-all increments token_version, legacy JWT is revoked too
+    assert client.post("/api/auth/logout-all", headers=legacy_headers).status_code == 200
+    assert client.get("/api/auth/me", headers=legacy_headers).status_code == 401

@@ -97,6 +97,10 @@ def upgrade() -> None:
             sa.Column("category_budgets_json", sa.Text(), nullable=True),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
         )
+    else:
+        _ensure_column("rooms", "room_code", sa.Column("room_code", sa.String(20), nullable=True))
+        _ensure_column("rooms", "monthly_budget", sa.Column("monthly_budget", sa.Numeric(12, 2), nullable=True))
+        _ensure_column("rooms", "category_budgets_json", sa.Column("category_budgets_json", sa.Text(), nullable=True))
 
     if "room_memberships" not in tables:
         op.create_table(
@@ -110,8 +114,10 @@ def upgrade() -> None:
             sa.Column("responded_at", sa.DateTime(timezone=True), nullable=True),
             sa.UniqueConstraint("room_id", "user_id", name="uq_room_membership_room_user"),
         )
-        op.create_index("ix_room_memberships_room_status", "room_memberships", ["room_id", "status"])
-        op.create_index("ix_room_memberships_user_status", "room_memberships", ["user_id", "status"])
+    else:
+        _ensure_column("room_memberships", "responded_at", sa.Column("responded_at", sa.DateTime(timezone=True), nullable=True))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_room_memberships_room_status ON room_memberships (room_id, status)"))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_room_memberships_user_status ON room_memberships (user_id, status)"))
 
     if "expenses" not in tables:
         op.create_table(
@@ -126,8 +132,8 @@ def upgrade() -> None:
             sa.Column("paid_by_id", sa.Integer(), sa.ForeignKey("users.id"), nullable=False),
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
         )
-        op.create_index("ix_expenses_room_date", "expenses", ["room_id", "expense_date"])
-        op.create_index("ix_expenses_room_category", "expenses", ["room_id", "category"])
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_expenses_room_date ON expenses (room_id, expense_date)"))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_expenses_room_category ON expenses (room_id, category)"))
 
     if "expense_splits" not in tables:
         op.create_table(
@@ -138,7 +144,7 @@ def upgrade() -> None:
             sa.Column("share_amount", sa.Numeric(12, 2), nullable=False),
             sa.UniqueConstraint("expense_id", "user_id", name="uq_expense_split_expense_user"),
         )
-        op.create_index("ix_expense_splits_user", "expense_splits", ["user_id"])
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_expense_splits_user ON expense_splits (user_id)"))
 
     if "settlements" not in tables:
         op.create_table(
@@ -157,9 +163,13 @@ def upgrade() -> None:
             sa.Column("verified_by_id", sa.Integer(), sa.ForeignKey("users.id"), nullable=True),
             sa.Column("verified_at", sa.DateTime(timezone=True), nullable=True),
         )
-        op.create_index("ix_settlements_room_status", "settlements", ["room_id", "status"])
-        op.create_index("ix_settlements_receiver_status", "settlements", ["receiver_id", "status"])
-        op.create_index("ix_settlements_payer_status", "settlements", ["payer_id", "status"])
+    else:
+        _ensure_column("settlements", "status", sa.Column("status", sa.String(20), nullable=False, server_default="PENDING"))
+        _ensure_column("settlements", "payment_mode", sa.Column("payment_mode", sa.String(20), nullable=True))
+        _ensure_column("settlements", "denied_reason", sa.Column("denied_reason", sa.String(255), nullable=True))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_settlements_room_status ON settlements (room_id, status)"))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_settlements_receiver_status ON settlements (receiver_id, status)"))
+    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_settlements_payer_status ON settlements (payer_id, status)"))
 
 
 def downgrade() -> None:

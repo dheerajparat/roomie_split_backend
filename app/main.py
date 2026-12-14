@@ -12,6 +12,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware, SecurityHeadersMiddleware
 from app.db.base import Base
+from app.db.migrations_runner import run_startup_migrations
 from app.db.session import check_db_connection, engine
 from app.modules.ai.router import router as ai_router
 from app.modules.analytics.router import router as analytics_router
@@ -31,7 +32,9 @@ configure_logging()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if not settings.is_production and engine.dialect.name == "sqlite":
+    if engine.dialect.name == "postgresql" and settings.AUTO_RUN_MIGRATIONS:
+        run_startup_migrations()
+    elif not settings.is_production and engine.dialect.name == "sqlite":
         Base.metadata.create_all(bind=engine)
     yield
 
