@@ -1,7 +1,11 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+"""Database engine, connection pooling, session factory, and health check helpers."""
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+
 from app.core.config import settings
+from app.db.base import Base
 
 database_url = settings.DATABASE_URL
 # SQLAlchemy 2.1 defaults a plain postgresql:// URL to psycopg (v3). The
@@ -25,15 +29,26 @@ else:
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
+        pool_recycle=1800,
     )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-Base = declarative_base()
 
 def get_db():
+    """Yield a scoped SQLAlchemy session."""
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
+
+
+def check_db_connection() -> bool:
+    """Run a lightweight connectivity check against the configured database."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True
+    except Exception:
+        return False

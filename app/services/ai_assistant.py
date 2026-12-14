@@ -12,8 +12,8 @@ from app.models.expense import Expense
 from app.models.room import Room
 from app.models.settlement import Settlement
 from app.models.user import User
-from app.routers.rooms import parse_category_budgets
 from app.schemas.ai import AiChatRequest, AiChatResponse, AiExpenseDraft, AiPendingAction
+from app.shared.utils import parse_category_budgets
 
 _BILL_TOPICS: dict[str, tuple[str, tuple[str, ...]]] = {
     "electricity": (

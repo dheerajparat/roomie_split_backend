@@ -1,0 +1,35 @@
+name: RoomieSplit Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Verify Alembic migrations (upgrade & downgrade)
+        env:
+          DATABASE_URL: sqlite:////tmp/ci_alembic.db
+          SECRET_KEY: ci-test-secret-key-minimum-32-bytes-long
+        run: |
+          alembic upgrade head
+          alembic downgrade 20261214_0001
+          alembic upgrade head
+      - name: Run unit, integration, security, and concurrency tests
+        env:
+          DATABASE_URL: sqlite:///:memory:
+          SECRET_KEY: ci-test-secret-key-minimum-32-bytes-long
+          ENVIRONMENT: development
+        run: pytest -v

@@ -179,7 +179,7 @@ def test_ai_chat_answers_questions_locally_and_accepts_long_history(monkeypatch)
             "email": "aichat@example.com",
             "username": "aichat",
             "full_name": "AI Chat User",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     )
     assert reg.status_code == 201
@@ -274,7 +274,7 @@ def test_ai_chat_preserves_gemini_answer_intent(monkeypatch):
             "email": "aichat2@example.com",
             "username": "aichat2",
             "full_name": "AI User Two",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     )
     headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
@@ -326,7 +326,7 @@ def test_ai_chat_100_questions_and_actions_suite(monkeypatch):
                 "email": email,
                 "username": username,
                 "full_name": full_name,
-                "password": "password123",
+                "password": "RoomiePass1!",
             },
         )
         assert r.status_code == 201, r.text
@@ -454,7 +454,7 @@ def test_settlement_online_offline_approve_and_deny_flow(monkeypatch):
             "email": "ram@example.com",
             "username": "ram_user",
             "full_name": "Ram Sharma",
-            "password": "password123",
+            "password": "RoomiePass1!",
             "upi_id": "ram@okicici",
         },
     ).json()
@@ -464,7 +464,7 @@ def test_settlement_online_offline_approve_and_deny_flow(monkeypatch):
             "email": "shyam@example.com",
             "username": "shyam_user",
             "full_name": "Shyam Verma",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     ).json()
     h_ram = {"Authorization": f"Bearer {ram['access_token']}"}
@@ -554,7 +554,7 @@ def test_rice_1125rs_paid_by_dheeraj_not_include_gulshan(monkeypatch):
             "email": "dheeraj@example.com",
             "username": "dheeraj",
             "full_name": "Dheeraj",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     ).json()
     gulshan = client.post(
@@ -563,7 +563,7 @@ def test_rice_1125rs_paid_by_dheeraj_not_include_gulshan(monkeypatch):
             "email": "gulshan@example.com",
             "username": "gulshan",
             "full_name": "Gulshan",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     ).json()
     aman = client.post(
@@ -572,7 +572,7 @@ def test_rice_1125rs_paid_by_dheeraj_not_include_gulshan(monkeypatch):
             "email": "aman2@example.com",
             "username": "aman2",
             "full_name": "Aman",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     ).json()
 
@@ -617,7 +617,7 @@ def test_receipt_analyze_pdf_and_image_uploads(monkeypatch):
             "email": "pdfuser@example.com",
             "username": "pdfuser",
             "full_name": "PDF User",
-            "password": "password123",
+            "password": "RoomiePass1!",
         },
     ).json()
     headers = {"Authorization": f"Bearer {reg['access_token']}"}
