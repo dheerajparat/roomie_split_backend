@@ -22,11 +22,11 @@ class SettlementRepository:
     def get_by_id_in_room(
         self, settlement_id: int, room_id: int, *, for_update: bool = False
     ) -> Settlement | None:
-        q = (
-            self.db.query(Settlement)
-            .options(joinedload(Settlement.payer), joinedload(Settlement.receiver))
-            .filter(Settlement.id == settlement_id, Settlement.room_id == room_id)
-        )
+        q = self.db.query(Settlement)
+        if not for_update:
+            # Avoid LEFT OUTER JOIN with FOR UPDATE, which PostgreSQL rejects.
+            q = q.options(joinedload(Settlement.payer), joinedload(Settlement.receiver))
+        q = q.filter(Settlement.id == settlement_id, Settlement.room_id == room_id)
         if for_update:
             q = q.with_for_update()
         return q.first()
